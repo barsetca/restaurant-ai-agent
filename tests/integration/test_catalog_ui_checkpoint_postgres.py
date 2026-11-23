@@ -1,7 +1,7 @@
 import os
 from types import SimpleNamespace
 from urllib.parse import urlparse
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from telegram.error import TimedOut
@@ -10,15 +10,23 @@ from app.agent.checkpoint import open_checkpoint_saver, setup_checkpoint_schema
 from app.agent.graph import build_agent_graph
 from app.agent.service import AgentService
 from app.bot.catalog_runtime import run_catalog_update
-from app.catalog_ui.callbacks import resolve_callback
-from app.catalog_ui.models import CatalogScreen, CatalogUiState
+from app.catalog_ui.callbacks import encode_callback, resolve_callback
+from app.catalog_ui.models import CatalogActionKind, CatalogScreen, CatalogUiState
 from app.catalog_ui.rendering import (
     RenderData,
     acknowledge_render,
     prepare_render,
     render_screen,
 )
-from app.menu.contracts import CartInspection
+from app.menu.contracts import (
+    CartInspection,
+    CartLine,
+    CartQuote,
+    DishDetail,
+    InspectedCartItem,
+)
+
+_DISH_ID = UUID("11111111-1111-1111-1111-111111111111")
 
 
 class _HomeMenu:
@@ -32,6 +40,58 @@ class _HomeMenu:
         del items
         return CartInspection(
             items=[], available_subtotal_minor=0, has_unavailable_items=False
+        )
+
+
+class _MutationMenu(_HomeMenu):
+    async def get_dish(self, dish_id: UUID) -> DishDetail:
+        return DishDetail(
+            dish_id=dish_id,
+            name="Синтетический суп",
+            category="Супы",
+            dietary_tags=[],
+            price_minor=1000,
+            currency="EUR",
+            description="Описание",
+            ingredients=[],
+            allergens=[],
+            available=True,
+        )
+
+    async def inspect_cart(self, items: object) -> CartInspection:
+        values = list(items)  # type: ignore[arg-type]
+        return CartInspection(
+            items=[
+                InspectedCartItem(
+                    dish_id=item.dish_id,
+                    name="Синтетический суп",
+                    quantity=item.quantity,
+                    unit_price_minor=1000,
+                    line_total_minor=1000 * item.quantity,
+                    available=True,
+                    missing=False,
+                )
+                for item in values
+            ],
+            available_subtotal_minor=sum(1000 * item.quantity for item in values),
+            has_unavailable_items=False,
+        )
+
+    async def calculate_cart(self, items: object) -> CartQuote:
+        values = list(items)  # type: ignore[arg-type]
+        lines = [
+            CartLine(
+                dish_id=item.dish_id,
+                name="Синтетический суп",
+                quantity=item.quantity,
+                unit_price_minor=1000,
+                line_total_minor=1000 * item.quantity,
+            )
+            for item in values
+        ]
+        return CartQuote(
+            items=lines,
+            subtotal_minor=sum(line.line_total_minor for line in lines),
         )
 
 
@@ -358,6 +418,106 @@ async def test_restart_recovery_replaces_pending_token_and_rejects_old_callback(
                 assert values[key] == value
             assert first_bot.send_message.await_count == 1
             assert second_bot.send_message.await_count == 1
+    finally:
+        async with open_checkpoint_saver(url) as saver:
+            await saver.adelete_thread(thread)
+
+
+@pytest.mark.integration
+async def test_cart_mutation_restart_replay_is_atomic_in_official_checkpoint() -> None:
+    url = os.getenv("TEST_CHECKPOINT_DATABASE_URL", "")
+    if not url:
+        pytest.skip("TEST_CHECKPOINT_DATABASE_URL is not set")
+    assert (
+        "test" in urlparse(url.replace("postgresql+asyncpg", "postgresql")).path.lower()
+    )
+    thread = f"catalog-mutation-test:{uuid4().hex}"
+    config = {"configurable": {"thread_id": thread}}
+    state = CatalogUiState(
+        active_screen=CatalogScreen.DISH_DETAIL,
+        requested_screen=CatalogScreen.DISH_DETAIL,
+        category_id="Супы",
+        selected_dish_id=str(_DISH_ID),
+    )
+    menu = _MutationMenu()
+    dish = await menu.get_dish(_DISH_ID)
+    state = acknowledge_render(
+        prepare_render(
+            state,
+            render_screen(state, RenderData(dish=dish)),
+            token="token201",
+            draft_revision=30,
+        ),
+        token="token201",
+        message_id=501,
+    )
+    increment_index = next(
+        index
+        for index, action in enumerate(state.active_actions)
+        if action.kind is CatalogActionKind.INCREMENT
+    )
+    payload = encode_callback("token201", increment_index)
+    bot = SimpleNamespace(
+        send_message=pytest.importorskip("unittest.mock").AsyncMock(),
+        edit_message_text=pytest.importorskip("unittest.mock").AsyncMock(
+            side_effect=TimedOut("synthetic")
+        ),
+    )
+    await setup_checkpoint_schema(url)
+    try:
+        async with open_checkpoint_saver(url) as saver:
+            graph = build_agent_graph(None, checkpointer=saver)
+            await graph.aupdate_state(
+                config,
+                {
+                    "catalog_ui": state.to_checkpoint(),
+                    "cart": [],
+                    "contacts": {"name": "Synthetic"},
+                    "quote_snapshot": {"synthetic": True},
+                    "draft_revision": 30,
+                    "order_stage": "idle",
+                },
+            )
+            service = AgentService(graph, persistence_required=True)
+            assert (
+                await run_catalog_update(
+                    service=service,
+                    menu_factory=_MutationMenu,
+                    bot=bot,
+                    chat_id=1,
+                    conversation_id=thread,
+                    update_id=1001,
+                    payload=payload,
+                    callback_message_id=501,
+                )
+                == "unknown"
+            )
+
+        async with open_checkpoint_saver(url) as saver:
+            graph = build_agent_graph(None, checkpointer=saver)
+            service = AgentService(graph, persistence_required=True)
+            values = (await graph.aget_state(config)).values
+            restored = CatalogUiState.from_checkpoint(values["catalog_ui"])
+            assert values["cart"] == [{"dish_id": str(_DISH_ID), "quantity": 1}]
+            assert values["draft_revision"] == 31
+            assert values["quote_snapshot"] is None
+            assert values["contacts"] == {"name": "Synthetic"}
+            assert restored.active_token == "token201"
+            assert restored.pending_render is not None
+            assert (
+                await run_catalog_update(
+                    service=service,
+                    menu_factory=_MutationMenu,
+                    bot=bot,
+                    chat_id=1,
+                    conversation_id=thread,
+                    update_id=1001,
+                    payload=payload,
+                    callback_message_id=501,
+                )
+                == "replay"
+            )
+            assert bot.edit_message_text.await_count == 1
     finally:
         async with open_checkpoint_saver(url) as saver:
             await saver.adelete_thread(thread)

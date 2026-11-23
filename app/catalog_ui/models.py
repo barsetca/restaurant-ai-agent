@@ -26,6 +26,8 @@ class CatalogActionKind(StrEnum):
     PREVIOUS_PAGE = "previous_page"
     INCREMENT = "increment"
     DECREMENT = "decrement"
+    QUANTITY_NOOP = "quantity_noop"
+    REMOVE = "remove"
     CHECKOUT = "checkout"
 
 
@@ -46,7 +48,7 @@ class NavigationContext(UiModel):
 
 
 class RenderedButton(UiModel):
-    label: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1)
     action: CatalogAction
     callback_data: str | None = Field(default=None, max_length=64)
 

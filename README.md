@@ -18,7 +18,7 @@ Cart/contact/confirmed drafts persist in the official checkpoint. Durable order 
 - `app/orders` limits LLM authority to structured intent extraction and implements deterministic cart, contact, quote, and explicit confirmation rules.
 - `app/menu` performs bounded menu search and deterministic integer-minor-unit cart calculation in transaction-level read-only PostgreSQL sessions.
 - `app/catalog_ui` defines a Telegram-independent, pure five-screen catalog state, renderer, navigation and bounded callback protocol; it is not connected to the running bot yet.
-- `mcp_server` exposes six read-only tools over stdio: `search_menu`, `get_dish`, `calculate_cart`, `list_categories`, `browse_menu`, and `inspect_cart`; `app/mcp` is the typed backend client adapter.
+- `mcp_server` exposes six read-only tools over stdio: `search_menu`, `get_dish`, `calculate_cart`, `list_categories`, `browse_menu`, and `inspect_cart`; `app/mcp` contains the typed adapter and an application-scoped manager that reuses one initialized local child across Telegram operations.
 - PostgreSQL remains the application database; M2 does not use it as a second FAQ index-state store.
 
 See [architecture](docs/ARCHITECTURE.md), [database architecture](docs/DATABASE_ARCHITECTURE.md), [decisions](docs/DECISIONS.md), [development status](docs/DEVELOPMENT_STATUS.md), [project handoff](docs/PROJECT_HANDOFF.md), and the [M5.2 design handoff](docs/M5_2_DESIGN_HANDOFF.md). Later decisions supersede older design-handoff text where they differ.
@@ -117,7 +117,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-This starts `backend`, `postgres`, and `qdrant` with persistent volumes. The Compose bind mount uses host path `GOOGLE_CREDENTIALS_PATH` (or `/dev/null` when unset), read-only at the configured container path; credentials are not copied into the image. The MCP server is not a separate Compose service: the M5 order dialog starts it on demand through `MenuMcpClient`.
+This starts `backend`, `postgres`, and `qdrant` with persistent volumes. The Compose bind mount uses host path `GOOGLE_CREDENTIALS_PATH` (or `/dev/null` when unset), read-only at the configured container path; credentials are not copied into the image. The MCP server is not a separate Compose service: backend lifespan starts one local stdio child before Telegram polling, reuses it for catalog and order operations, and closes it during shutdown.
 
 ```bash
 docker compose config
@@ -272,8 +272,8 @@ Live Google Sheets/OpenAI/Qdrant verification has passed on synthetic FAQ data, 
 
 ## Current status
 
-M1–M4 are accepted/READY. M5 remains **IN PROGRESS**. M5.2-A2.3 passed owner manual Telegram acceptance; M5.2-A3.1 and M5.2-A3.2 are **ACCEPTED**. M5.2-A3.3 is **IMPLEMENTED / READY FOR OWNER REVIEW**, not accepted: the «Меню» entry, five catalog screens, checkpoint acknowledgement, replay, same-thread serialization and user-initiated recovery are wired. Inline catalog navigation is edit-first; the explicit «Меню» recovery sends a fresh HOME so client-side deletion of old Telegram history cannot make a successful edit invisible. Catalog cart mutations remain disabled until A3.4. Automated unit and isolated PostgreSQL saver checks pass; Telegram LIVE was not rerun. M6 and M7 are **NOT STARTED**. No durable order or Calendar side effect exists in M5. PERF-001 and checkpoint PII retention/pruning remain open. See [development status](docs/DEVELOPMENT_STATUS.md) for evidence and limits.
+M1–M4 are accepted/READY. M5 remains **IN PROGRESS**. M5.2-A2.3 passed owner manual Telegram acceptance; M5.2-A3.1 through A3.4 (including LIVE-001 and persistent MCP lifecycle) are **ACCEPTED**. A3.4 Telegram LIVE verified replay-safe cart quantity changes, checkout entry/cancellation with preserved cart, and a persistent local stdio MCP child. Two concrete LIVE measurements reduced catalog mutation runtime from 1974.80 ms to 190.87 ms; this is not a latency guarantee or percentile. Real order confirmation was intentionally not exercised. M6 and M7 are **NOT STARTED**. No durable order or Calendar side effect exists in M5. Checkpoint PII retention/pruning, distributed multi-instance coordination, DB-backed persistent-MCP integration, crash injection, and multi-chat LIVE stress remain open. See [development status](docs/DEVELOPMENT_STATUS.md) for evidence and limits.
 
 ## Next milestones
 
-The next step is owner review of M5.2-A3.3. A3.4 and later slices do not start automatically. M6 durable orders/Calendar and M7 admin/Menu/Settings sync remain future work. Checkpoint retention, distributed multi-instance coordination, evaluation and PERF-001 instrumentation also remain open. See the [M5.2 design handoff](docs/M5_2_DESIGN_HANDOFF.md) and [project handoff](docs/PROJECT_HANDOFF.md).
+The next planned M5.2 increment is A4, subject to a separate owner task; it does not start automatically. M6 durable orders/Calendar and M7 admin/Menu/Settings sync remain future work. Checkpoint retention, distributed multi-instance coordination, evaluation and the remaining persistent-MCP verification risks stay open. See the [M5.2 design handoff](docs/M5_2_DESIGN_HANDOFF.md) and [project handoff](docs/PROJECT_HANDOFF.md).

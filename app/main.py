@@ -12,6 +12,7 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.db.session import create_engine
 from app.mcp.client import MenuMcpClient
+from app.mcp.manager import PersistentMenuMcpManager
 from app.orders.dialog import OrderDialog
 from app.orders.intent import LlmOrderIntentExtractor
 from app.orders.settings import OrderSettingsRepository
@@ -39,6 +40,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.faq_runtime = None
         app.state.agent_service = None
         app.state.checkpointer = None
+        app.state.mcp_manager = None
         app.state.checkpoint_required = app_settings.telegram_enabled
         checkpoint_stack = AsyncExitStack()
         try:
@@ -66,7 +68,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     else None
                 )
 
-                def menu_factory() -> MenuMcpClient:
+                def mcp_client_factory() -> MenuMcpClient:
                     return MenuMcpClient(
                         app_settings.database_url,
                         startup_timeout_seconds=app_settings.mcp_startup_timeout_seconds,
@@ -74,6 +76,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         shutdown_timeout_seconds=app_settings.mcp_shutdown_timeout_seconds,
                         log_level=app_settings.log_level,
                     )
+
+                app.state.mcp_manager = PersistentMenuMcpManager(mcp_client_factory)
+                # Mandatory menu infrastructure is ready before handlers/polling.
+                await app.state.mcp_manager.start()
+                menu_factory = app.state.mcp_manager
 
                 order_dialog = OrderDialog(
                     menu_factory,
@@ -98,6 +105,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             if app.state.telegram_application is not None:
                 await stop_polling(app.state.telegram_application)
+            if app.state.mcp_manager is not None:
+                await app.state.mcp_manager.close()
             if app.state.faq_runtime is not None:
                 await app.state.faq_runtime.close()
             await checkpoint_stack.aclose()

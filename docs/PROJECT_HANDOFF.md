@@ -1,10 +1,10 @@
 # Project Handoff — контекст для нового чата
 
-**Текущий инкремент: M5.2-A3.3 — IMPLEMENTED / READY FOR OWNER REVIEW, не ACCEPTED.** Последний принятый инкремент — A3.2 (owner, 2026-11-20). A3.3 добавляет кнопку «Меню», runtime пяти catalog screens, единый lock для start/text/order/catalog, checkpoint-before-delivery, replay, fail-closed recovery и separate active/pending contexts. LIVE-001 исправлен: inline callbacks остаются edit-first, но explicit Reply Keyboard «Меню» всегда делает один user-initiated `sendMessage` HOME, не редактируя persisted `active_message_id`; Telegram Bot API не даёт надёжного сигнала о локальном удалении истории. Это исключает невидимый successful edit после history deletion, не является auto resend и инвалидирует старые tokens. Verification closure 059 закрыл два owner-review gaps. Full unit 313 PASS; Telegram LIVE не повторялся. Отчёты/snapshots 057, 059 и 060.
+**Последний закрытый инкремент: M5.2-A3.4 — ACCEPTED владельцем 2026-11-23.** A3.4 подключает deterministic catalog cart mutations и вход в existing checkout: mutation + pending UI + replay metadata фиксируются одной graph transition до delivery; successful delivery активирует новый revision/token, timeout оставляет pending без resend. DISH_LIST больше не содержит `+/-`; DISH_DETAIL и CART имеют revision-bound controls. CART subtotal приходит из `calculate_cart`; valid persisted quote дополнительно показывает delivery/total. Checkout выполняется existing `OrderDialog` action под общим per-thread lock, сохраняет draft/contacts/revision и атомарно инвалидирует старый catalog token. Owner LIVE PASS: `+,+,−`, cart, checkout entry/cancel and cart preservation; persistent MCP startup before polling/reuse observed. Concrete mutation comparison: 1974.80 → 190.87 ms, not a latency guarantee. Real confirmation intentionally not tested. Automated final evidence: full unit 339 PASS, focused 21 PASS, affected 134 PASS; reports 061–065.
 
-Актуальные контракты: UI state — optional JSON-safe поле existing LangGraph PostgreSQL checkpoint; callback `cat:1` использует short token и bounded registry. Pending callbacks не разрешаются; active/pending navigation разделены. Catalog prepare + replay metadata фиксируются graph terminal update до delivery; ack записывается только после Telegram success. Unknown outcomes не подтверждаются и не повторяются автоматически. Категории — 10, блюда — 5 с `has_more` и одним bounded shrink recovery read. Catalog `+/-` и checkout не исполняются до A3.4.
+Актуальные контракты: UI state — optional JSON-safe поле existing LangGraph PostgreSQL checkpoint; callback `cat:1` использует short token и bounded registry. Pending callbacks не разрешаются; mutations требуют active message ID и exact `draft_revision`. Catalog mutation применяет existing `add_items`/`decrement`/`remove_item`, инвалидирует quote и повышает revision только в той же graph transition, которая записывает pending screen/replay. Ошибка MCP/validation до transition не меняет state. Checkout не копирует business logic: graph передаёт fixed `checkout` proposal существующему `OrderDialog`; catalog authority инвалидируется в том же terminal update.
 
-**Следующий шаг:** owner review A3.3; не начинать A3.4 без отдельного задания. Ниже сохранены исторические записи; они описывают состояние на момент соответствующих отчетов.
+**Следующий шаг:** A4 только по отдельному owner task. Не начинать A5/M6 автоматически. Ниже сохранены исторические записи; они описывают состояние на момент соответствующих отчётов.
 
 **A3.2 corrective closure:** category pagination по 10 с независимым checkpoint offset и pending mutation guard реализованы; full unit 301 PASS, isolated PostgreSQL checkpoint 1 PASS. Telegram adapter отсутствует. Owner acceptance ожидается; A3.3 требует отдельного задания. См. отчет 053 и ADR-026.
 
@@ -24,7 +24,7 @@
 
 ## Что это
 
-Учебный Restaurant AI Agent. M1–M4 приняты. M5 остается IN PROGRESS: M5.2-A2.3 прошел owner LIVE acceptance, M5.2-A3.1 и A3.2 приняты владельцем; A3.3 реализован и ожидает owner review без Telegram LIVE. A3.4 и M6 не начинались. Исходные DOCX остаются в ChatGPT Sources.
+Учебный Restaurant AI Agent. M1–M4 приняты. M5 остается IN PROGRESS: M5.2-A2.3 прошел owner LIVE acceptance, M5.2-A3.1–A3.4 приняты владельцем. A4/A5 и M6 не начинались. Исходные DOCX остаются в ChatGPT Sources.
 
 ## Прежде чем продолжать
 
@@ -395,3 +395,15 @@ Google Sheets изменял только пользователь. Codex исп
 - MCP client **4 PASS**, MenuService **13 PASS**, OrderDialog **98 PASS**, full unit **269 PASS / 1 FAIL**. Единственный FAIL локализован в `test_mcp_protocol.py`: fake service получает raw whitespace и возвращает dish, тогда как production `MenuService` нормализует category и real integration возвращает empty page. Это reproducible **TEST DEFECT, LOW**, не application defect.
 - Discovery публикует шесть tools. `list_categories` не требует аргументов; `inspect_cart.items` допускает empty array; browse bounds/default корректны. `browse_menu.category` остается optional в DTO/schema. Missing/empty/whitespace/unknown category fail closed пустой страницей и не раскрывает весь catalog; это **CONTRACT DEVIATION, LOW**, требующее owner decision о required schema.
 - Ruff check/format, compileall, frozen lock check и diff check PASS. Код/контракты/тесты в recovery-задании не менялись. Следующий шаг до acceptance: отдельно разрешить исправление fake service/test и принять решение по required/optional category, затем повторить protocol suite. Отчет: `history/044_M5_2_A3_1_environment_recovery_verification_report.md`. A3.2 и M6 не начинать.
+
+## M5.2-A3.4 persistent MCP session handoff
+
+**Статус:** **ACCEPTED владельцем**, 2026-11-23.
+
+- `app/main.py` создаёт `PersistentMenuMcpManager` после official checkpoint readiness и до `build_telegram_application`/polling. Manager callable передан одновременно в `OrderDialog` и catalog bot data, поэтому все Telegram runtime MCP consumers используют один initialized local stdio process. CLI/integration jobs сохраняют прямой `MenuMcpClient`.
+- Manager lock сериализует полные existing MCP context blocks разных threads. Это conservative single-session model без pool; Telegram/LLM не входят в lock. Stop order: polling → active MCP lease drain/child close → FAQ/checkpointer/engine cleanup.
+- Timeout/protocol failure/cancellation закрывают unhealthy child и возвращают исходную ошибку без retry. Первый следующий lease single-flight создаёт replacement; concurrent waiters reuse его. Initial startup failure не допускает polling.
+- Child получает только existing `DATABASE_URL`/`LOG_LEVEL`. Logs содержат только bounded operation/outcome/timings/reuse/recovery counters; thread/user IDs, callback payload, cart/contact content и DSN не логируются.
+- Automated evidence: focused real/fake lifecycle **21 PASS**, affected **134 PASS**, full unit **339 PASS**, Ruff/format/diff PASS. Real stdio no-DB integration увидел один child PID на двух leases и подтвердил exit. Metadata-only local probe отделил startup 780.96 ms и shutdown 237.96 ms от reused operations 2.18–2.90 ms.
+- Owner LIVE acceptance: startup before polling 1447.85 ms, `mcp_session_reused=true`, recovery count/acquisition wait 0; `+,+,−`, correct cart, checkout entry and cancellation with preserved cart PASS. Catalog mutation comparison was 1974.80 → 190.87 ms, full callback 301.11 ms, delivery 117.58 ms. Those are two concrete measurements, not a percentile or latency guarantee. Real confirmation intentionally was not tested.
+- Known accepted limits: DB-backed persistent-MCP integration, controlled subprocess crash injection and multi-chat concurrent LIVE stress were not run. Next planned increment is A4, only under a separate task; A5/M6 do not start automatically.

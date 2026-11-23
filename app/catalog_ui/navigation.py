@@ -111,8 +111,10 @@ def navigate(
         proposed = (
             action.offset if action.offset is not None else active.categories_offset
         )
-        changes["categories_offset"] = normalize_offset(
-            proposed, total_items or 0, CATEGORIES_PAGE_SIZE
+        changes["categories_offset"] = (
+            max(0, proposed)
+            if total_items is None
+            else normalize_offset(proposed, total_items, CATEGORIES_PAGE_SIZE)
         )
     elif screen is CatalogScreen.DISH_LIST and kind in {
         CatalogActionKind.NEXT_PAGE,

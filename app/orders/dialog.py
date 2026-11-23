@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import unicodedata
+from html import escape
 from secrets import token_urlsafe
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
@@ -151,6 +152,20 @@ def _display_name(value: str) -> str:
     return value if len(value) <= 80 else value[:77] + "..."
 
 
+def _display_requested_at(value: str | None) -> str:
+    """Keep ISO/Madrid storage semantics, but never expose them in Telegram UI."""
+    if value is None:
+        return "Как можно скорее"
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            raise ValueError("timezone is required")
+    except (TypeError, ValueError):
+        # Invalid checkpoint content must not become a technical timestamp in UI.
+        return "Время уточняется"
+    return parsed.astimezone(MADRID).strftime("%d.%m.%Y, %H:%M")
+
+
 def _cart_from_state(state: dict[str, Any]) -> list[CartStateItem]:
     try:
         return [CartStateItem.model_validate(item) for item in state.get("cart", [])]
@@ -233,25 +248,30 @@ def _quote_fingerprint(quote: CartQuote, delivery_fee: int, revision: int) -> st
 
 
 def _format_summary(snapshot: QuoteSnapshot, contacts: ContactData) -> str:
-    lines = ["Проверьте заказ:"]
+    lines = ["<b>📋 Проверьте заказ</b>", "<b>🍽 Блюда</b>"]
     for item in snapshot.items:
         lines.append(
-            f"• {_display_name(str(item['name']))} × {item['quantity']} — {_money(int(item['line_total_minor']))}"
+            f"{escape(_display_name(str(item['name'])), quote=False)}\n"
+            f"{item['quantity']} × {_money(int(item['unit_price_minor']))} = "
+            f"{_money(int(item['line_total_minor']))}"
         )
-    requested = contacts.requested_at or "как можно скорее"
+    requested = _display_requested_at(contacts.requested_at)
     lines.extend(
         [
+            "<b>💶 Стоимость</b>",
             f"Блюда: {_money(snapshot.subtotal_minor)}",
             f"Доставка: {_money(snapshot.delivery_fee_minor)}",
-            f"Итого: {_money(snapshot.total_minor)}",
-            f"Получатель: {contacts.customer_name}",
-            f"Телефон: {contacts.phone}",
-            f"Адрес: {contacts.address}",
-            f"Время: {requested}",
-            "Для подтверждения отправьте ровно: «Подтверждаю».",
+            f"<b>Итого: {_money(snapshot.total_minor)}</b>",
+            "<b>👤 Получатель</b>",
+            escape(contacts.customer_name or "—", quote=False),
+            escape(contacts.phone or "—", quote=False),
+            "<b>📍 Доставка</b>",
+            escape(contacts.address or "—", quote=False),
+            requested,
+            "Подтвердите заказ кнопкой «Подтвердить» ниже или отправьте «Подтверждаю».",
         ]
     )
-    return "\n".join(lines)
+    return "\n\n".join(lines)
 
 
 def _validate_name(value: str) -> str | None:
@@ -263,8 +283,7 @@ def _validate_name(value: str) -> str | None:
     ):
         return None
     normalized = "".join(
-        " " if unicodedata.category(char) == "Zs" else char
-        for char in normalized
+        " " if unicodedata.category(char) == "Zs" else char for char in normalized
     )
     normalized = normalized.translate(str.maketrans("‐‑‒–", "----"))
     cleaned = " ".join(normalized.strip().split())
@@ -313,8 +332,7 @@ def _validate_address(value: str) -> str | None:
     ):
         return None
     normalized = "".join(
-        " " if unicodedata.category(char) == "Zs" else char
-        for char in normalized
+        " " if unicodedata.category(char) == "Zs" else char for char in normalized
     )
     cleaned = " ".join(normalized.strip().split())
     if not 5 <= len(cleaned) <= 300:
@@ -402,7 +420,9 @@ def _context_source(state: dict[str, Any]) -> ContextSource:
     has_current = isinstance(state.get("confirmed_order"), dict)
     pending_actions: tuple[object, ...] = ()
     try:
-        pending = PendingClarification.model_validate(state.get("pending_clarification"))
+        pending = PendingClarification.model_validate(
+            state.get("pending_clarification")
+        )
         pending_actions = tuple(choice.action for choice in pending.choices)
     except ValidationError:
         pass
@@ -425,9 +445,7 @@ def _pending_clarification(state: dict[str, Any]) -> PendingClarification | None
         return None
 
 
-def _new_pending_clarification(
-    reason: str, stage: str
-) -> PendingClarification:
+def _new_pending_clarification(reason: str, stage: str) -> PendingClarification:
     choices = (
         [
             {"action": "view_cart", "label": "Показать корзину"},
@@ -587,7 +605,9 @@ class OrderDialog:
                     guarded.model_dump(mode="json"),
                     llm_called=False,
                 )
-            if _looks_like_faq(message) and not contains_obvious_sensitive_data(message):
+            if _looks_like_faq(message) and not contains_obvious_sensitive_data(
+                message
+            ):
                 return classified("faq", None, llm_called=False)
             if pending.reason == "dish_referent":
                 if contains_obvious_sensitive_data(message) or not message.strip():
@@ -1135,7 +1155,9 @@ class OrderDialog:
         snapshot_data = state.get("confirmed_order")
         if not isinstance(snapshot_data, dict):
             archive = state.get("confirmed_order_archive")
-            snapshot_data = archive[-1] if isinstance(archive, list) and archive else None
+            snapshot_data = (
+                archive[-1] if isinstance(archive, list) and archive else None
+            )
         try:
             snapshot = ConfirmedOrder.model_validate(snapshot_data)
         except ValidationError:

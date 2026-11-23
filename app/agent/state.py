@@ -38,3 +38,5 @@ class AgentState(TypedDict, total=False):
     last_referenced_dish_id: str | None
     catalog_ui: dict[str, Any]
     catalog_transition: dict[str, Any] | None
+    catalog_order_action: str | None
+    catalog_order_ui: dict[str, Any] | None

@@ -1,11 +1,13 @@
 import json
 import logging
 import sys
+from time import perf_counter
 
 import httpx
 import pytest
 
 from app.bot.bootstrap import _telegram_request_started, _telegram_response_received
+from app.bot.catalog_runtime import CatalogReadTimings, _timing
 from app.core.logging import JsonFormatter, SecretRedactor
 
 TELEGRAM_TOKEN = "123456789:synthetic_telegram_token_value_12345"
@@ -154,3 +156,56 @@ async def test_telegram_http_timing_log_has_safe_diagnostics(
     assert isinstance(record.duration_ms, float)
     assert record.duration_ms >= 0
     assert TELEGRAM_TOKEN not in str(record.__dict__)
+
+
+def test_catalog_timing_phases_are_preserved_by_json_formatter(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reads = CatalogReadTimings(
+        session_setup=0.004,
+        session_shutdown=0.001,
+        get_dish=0.002,
+        inspect_cart=0.001,
+        get_dish_calls=1,
+        inspect_cart_calls=1,
+    )
+    with caplog.at_level(logging.INFO, logger="app.bot.catalog_runtime"):
+        _timing(
+            "catalog_mutation",
+            perf_counter() - 0.01,
+            lock_wait=0.001,
+            checkpoint_load=0.002,
+            mcp_mutation=0.003,
+            graph_checkpoint=0.002,
+            telegram_delivery=0.001,
+            acknowledgement=0.001,
+            ui_render=0.0005,
+            reads=reads,
+        )
+
+    payload = _format(caplog.records[-1])
+    expected = {
+        "lock_wait_ms",
+        "checkpoint_load_ms",
+        "mcp_mutation_ms",
+        "graph_checkpoint_ms",
+        "telegram_delivery_ms",
+        "acknowledgement_ms",
+        "total_ms",
+        "catalog_io_ms",
+        "mcp_session_setup_ms",
+        "mcp_session_shutdown_ms",
+        "mcp_tool_calls_ms",
+        "get_dish_ms",
+        "inspect_cart_ms",
+        "ui_render_ms",
+        "runtime_overhead_ms",
+    }
+    assert expected <= payload.keys()
+    assert payload["operation"] == "catalog_mutation"
+    assert all(isinstance(payload[field], float) for field in expected)
+    assert payload["total_ms"] >= 0
+    assert payload["get_dish_calls"] == 1
+    assert payload["inspect_cart_calls"] == 1
+    assert payload["catalog_io_ms"] == 8.0
+    assert "payload" not in payload and "token" not in payload

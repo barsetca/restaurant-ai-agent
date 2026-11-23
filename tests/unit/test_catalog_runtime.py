@@ -1,5 +1,7 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -8,11 +10,30 @@ from telegram.error import TimedOut
 from app.agent.graph import build_agent_graph
 from app.agent.service import AgentService
 from app.bot.catalog_runtime import run_catalog_update
-from app.catalog_ui.models import CatalogScreen, CatalogUiState
-from app.menu.contracts import CartInspection, CategoryList, CategorySummary
+from app.catalog_ui.callbacks import encode_callback
+from app.catalog_ui.models import CatalogActionKind, CatalogScreen, CatalogUiState
+from app.catalog_ui.rendering import (
+    RenderData,
+    acknowledge_render,
+    prepare_render,
+    render_screen,
+)
+from app.menu.contracts import (
+    CartInspection,
+    CartLine,
+    CartQuote,
+    CategoryList,
+    CategorySummary,
+    DishDetail,
+    InspectedCartItem,
+)
+
+DISH_ID = UUID("11111111-1111-1111-1111-111111111111")
 
 
 class FakeMenu:
+    available = True
+
     async def __aenter__(self):
         return self
 
@@ -20,9 +41,21 @@ class FakeMenu:
         return None
 
     async def inspect_cart(self, items):
-        del items
         return CartInspection(
-            items=[], available_subtotal_minor=0, has_unavailable_items=False
+            items=[
+                InspectedCartItem(
+                    dish_id=item.dish_id,
+                    name="Суп",
+                    quantity=item.quantity,
+                    unit_price_minor=1000,
+                    line_total_minor=1000 * item.quantity,
+                    available=self.available,
+                    missing=False,
+                )
+                for item in items
+            ],
+            available_subtotal_minor=sum(1000 * item.quantity for item in items),
+            has_unavailable_items=bool(items) and not self.available,
         )
 
     async def list_categories(self):
@@ -31,6 +64,114 @@ class FakeMenu:
                 CategorySummary(id="soups", name="Супы", available_dish_count=1)
             ]
         )
+
+    async def get_dish(self, dish_id):
+        return DishDetail(
+            dish_id=dish_id,
+            name="Суп",
+            category="Супы",
+            dietary_tags=[],
+            price_minor=1000,
+            currency="EUR",
+            description="Описание",
+            ingredients=["вода"],
+            allergens=[],
+            available=self.available,
+        )
+
+    async def calculate_cart(self, items):
+        lines = [
+            CartLine(
+                dish_id=item.dish_id,
+                name="Суп",
+                quantity=item.quantity,
+                unit_price_minor=1000,
+                line_total_minor=1000 * item.quantity,
+            )
+            for item in items
+        ]
+        return CartQuote(
+            items=lines,
+            subtotal_minor=sum(line.line_total_minor for line in lines),
+        )
+
+
+def active_detail(*, revision: int = 7, message_id: int = 42):
+    state = CatalogUiState(
+        active_screen=CatalogScreen.DISH_DETAIL,
+        requested_screen=CatalogScreen.DISH_DETAIL,
+        category_id="Супы",
+        selected_dish_id=str(DISH_ID),
+    )
+    rendered = render_screen(
+        state,
+        RenderData(
+            dish=DishDetail(
+                dish_id=DISH_ID,
+                name="Суп",
+                category="Супы",
+                dietary_tags=[],
+                price_minor=1000,
+                currency="EUR",
+                description="Описание",
+                ingredients=[],
+                allergens=[],
+                available=True,
+            )
+        ),
+    )
+    return acknowledge_render(
+        prepare_render(state, rendered, token="token001", draft_revision=revision),
+        token="token001",
+        message_id=message_id,
+    )
+
+
+def active_cart(*, revision: int = 7, message_id: int = 42):
+    state = CatalogUiState(
+        active_screen=CatalogScreen.CART,
+        requested_screen=CatalogScreen.CART,
+    )
+    cart = CartInspection(
+        items=[
+            InspectedCartItem(
+                dish_id=DISH_ID,
+                name="Суп",
+                quantity=2,
+                unit_price_minor=1000,
+                line_total_minor=2000,
+                available=True,
+                missing=False,
+            )
+        ],
+        available_subtotal_minor=2000,
+        has_unavailable_items=False,
+    )
+    quote = CartQuote(
+        items=[
+            CartLine(
+                dish_id=DISH_ID,
+                name="Суп",
+                quantity=2,
+                unit_price_minor=1000,
+                line_total_minor=2000,
+            )
+        ],
+        subtotal_minor=2000,
+    )
+    rendered = render_screen(state, RenderData(cart=cart, cart_quote=quote))
+    return acknowledge_render(
+        prepare_render(state, rendered, token="token010", draft_revision=revision),
+        token="token010",
+        message_id=message_id,
+    )
+
+
+def payload_for(state: CatalogUiState, kind: CatalogActionKind) -> str:
+    index = next(
+        i for i, action in enumerate(state.active_actions) if action.kind is kind
+    )
+    return encode_callback(state.active_token or "", index)
 
 
 def runtime():
@@ -214,3 +355,492 @@ async def test_checkpoint_failures_bound_telegram_delivery() -> None:
         ).values["catalog_ui"]
     )
     assert ui.pending_render is not None and ui.active_token is None
+
+
+async def test_increment_is_atomic_replayed_and_revision_bound() -> None:
+    class TrackingMenu(FakeMenu):
+        sessions = 0
+        get_dish_calls = 0
+
+        async def __aenter__(self):
+            type(self).sessions += 1
+            return await super().__aenter__()
+
+        async def get_dish(self, dish_id):
+            type(self).get_dish_calls += 1
+            return await super().get_dish(dish_id)
+
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "mutation-thread"}}
+    active = active_detail()
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [{"dish_id": str(DISH_ID), "quantity": 1}],
+            "contacts": {"customer_name": "Synthetic"},
+            "quote_snapshot": {"synthetic": True},
+            "draft_revision": 7,
+            "order_stage": "idle",
+        },
+    )
+    bot = SimpleNamespace(
+        send_message=AsyncMock(),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+    payload = payload_for(active, CatalogActionKind.INCREMENT)
+    args = dict(
+        service=service,
+        menu_factory=TrackingMenu,
+        bot=bot,
+        chat_id=1,
+        conversation_id="mutation-thread",
+        update_id=50,
+        payload=payload,
+        callback_message_id=42,
+    )
+    assert await run_catalog_update(**args) == "delivered"
+    assert await run_catalog_update(**args) == "replay"
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == [{"dish_id": str(DISH_ID), "quantity": 2}]
+    assert values["draft_revision"] == 8
+    assert values["quote_snapshot"] is None
+    assert values["contacts"] == {"customer_name": "Synthetic"}
+    assert bot.edit_message_text.await_count == 1
+    assert TrackingMenu.sessions == 1
+    assert TrackingMenu.get_dish_calls == 1
+    assert await run_catalog_update(**{**args, "update_id": 51}) == "stale"
+
+
+async def test_category_pagination_uses_one_session_and_one_category_read() -> None:
+    class TrackingMenu(FakeMenu):
+        sessions = 0
+        category_reads = 0
+
+        async def __aenter__(self):
+            type(self).sessions += 1
+            return await super().__aenter__()
+
+        async def list_categories(self):
+            type(self).category_reads += 1
+            return CategoryList(
+                categories=[
+                    CategorySummary(
+                        id=f"category-{index}",
+                        name=f"Категория {index}",
+                        available_dish_count=1,
+                    )
+                    for index in range(15)
+                ]
+            )
+
+    state = CatalogUiState(
+        active_screen=CatalogScreen.CATEGORIES,
+        requested_screen=CatalogScreen.CATEGORIES,
+    )
+    rendered = render_screen(
+        state,
+        RenderData(categories=await TrackingMenu().list_categories()),
+    )
+    active = acknowledge_render(
+        prepare_render(state, rendered, token="token001", draft_revision=3),
+        token="token001",
+        message_id=42,
+    )
+    TrackingMenu.category_reads = 0
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "category-page-single-read"}}
+    await graph.aupdate_state(
+        config,
+        {"catalog_ui": active.to_checkpoint(), "cart": [], "draft_revision": 3},
+    )
+    bot = SimpleNamespace(
+        send_message=AsyncMock(),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=TrackingMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="category-page-single-read",
+            update_id=53,
+            payload=payload_for(active, CatalogActionKind.NEXT_PAGE),
+            callback_message_id=42,
+        )
+        == "delivered"
+    )
+    assert TrackingMenu.sessions == 1
+    assert TrackingMenu.category_reads == 1
+    updated = CatalogUiState.from_checkpoint(
+        (await graph.aget_state(config)).values["catalog_ui"]
+    )
+    assert updated.categories_offset == 10
+
+
+async def test_quantity_button_is_revision_bound_noop_without_delivery_or_mutation() -> (
+    None
+):
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "quantity-noop"}}
+    active = active_detail(revision=7)
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [{"dish_id": str(DISH_ID), "quantity": 2}],
+            "draft_revision": 7,
+            "order_stage": "idle",
+        },
+    )
+    bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="quantity-noop",
+            update_id=52,
+            payload=payload_for(active, CatalogActionKind.QUANTITY_NOOP),
+            callback_message_id=42,
+        )
+        == "noop"
+    )
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == [{"dish_id": str(DISH_ID), "quantity": 2}]
+    assert values["draft_revision"] == 7
+    bot.edit_message_text.assert_not_awaited()
+
+
+async def test_decrement_one_removes_line_and_preserves_contacts() -> None:
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "remove-thread"}}
+    active = active_detail(revision=3)
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [{"dish_id": str(DISH_ID), "quantity": 1}],
+            "contacts": {"phone": "+34123456789"},
+            "draft_revision": 3,
+            "order_stage": "idle",
+        },
+    )
+    bot = SimpleNamespace(
+        send_message=AsyncMock(),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="remove-thread",
+            update_id=60,
+            payload=payload_for(active, CatalogActionKind.DECREMENT),
+            callback_message_id=42,
+        )
+        == "delivered"
+    )
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == []
+    assert values["draft_revision"] == 4
+    assert values["contacts"] == {"phone": "+34123456789"}
+
+
+async def test_mutation_delivery_timeout_keeps_single_persisted_change_pending() -> (
+    None
+):
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "mutation-timeout"}}
+    active = active_detail(revision=2)
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [],
+            "draft_revision": 2,
+            "order_stage": "idle",
+        },
+    )
+    bot = SimpleNamespace(
+        send_message=AsyncMock(),
+        edit_message_text=AsyncMock(side_effect=TimedOut("synthetic")),
+    )
+    args = dict(
+        service=service,
+        menu_factory=FakeMenu,
+        bot=bot,
+        chat_id=1,
+        conversation_id="mutation-timeout",
+        update_id=70,
+        payload=payload_for(active, CatalogActionKind.INCREMENT),
+        callback_message_id=42,
+    )
+    assert await run_catalog_update(**args) == "unknown"
+    restarted_service = AgentService(graph, persistence_required=True)
+    assert (
+        await run_catalog_update(**{**args, "service": restarted_service}) == "replay"
+    )
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == [{"dish_id": str(DISH_ID), "quantity": 1}]
+    assert values["draft_revision"] == 3
+    ui = CatalogUiState.from_checkpoint(values["catalog_ui"])
+    assert ui.pending_render is not None
+    assert ui.active_token == "token001"
+    assert bot.edit_message_text.await_count == 1
+
+
+async def test_limit_and_unavailable_increment_fail_without_partial_mutation() -> None:
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "rejected-mutation"}}
+    active = active_detail(revision=5)
+    initial = [{"dish_id": str(DISH_ID), "quantity": 20}]
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": initial,
+            "draft_revision": 5,
+            "order_stage": "idle",
+        },
+    )
+    bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
+    args = dict(
+        service=service,
+        menu_factory=FakeMenu,
+        bot=bot,
+        chat_id=1,
+        conversation_id="rejected-mutation",
+        update_id=80,
+        payload=payload_for(active, CatalogActionKind.INCREMENT),
+        callback_message_id=42,
+    )
+    assert await run_catalog_update(**args) == "unavailable"
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == initial and values["draft_revision"] == 5
+    bot.edit_message_text.assert_not_awaited()
+
+    class UnavailableMenu(FakeMenu):
+        available = False
+
+    assert (
+        await run_catalog_update(
+            **{**args, "menu_factory": UnavailableMenu, "update_id": 81}
+        )
+        == "unavailable"
+    )
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == initial and values["draft_revision"] == 5
+
+
+async def test_cart_remove_and_active_checkout_stage_guard() -> None:
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "cart-remove"}}
+    active = active_cart(revision=9)
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [{"dish_id": str(DISH_ID), "quantity": 2}],
+            "draft_revision": 9,
+            "order_stage": "idle",
+        },
+    )
+    bot = SimpleNamespace(
+        send_message=AsyncMock(),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="cart-remove",
+            update_id=100,
+            payload=payload_for(active, CatalogActionKind.REMOVE),
+            callback_message_id=42,
+        )
+        == "delivered"
+    )
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == [] and values["draft_revision"] == 10
+
+    guarded = active_detail(revision=10)
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": guarded.to_checkpoint(),
+            "cart": [],
+            "draft_revision": 10,
+            "order_stage": "collecting_name",
+        },
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="cart-remove",
+            update_id=101,
+            payload=payload_for(guarded, CatalogActionKind.INCREMENT),
+            callback_message_id=42,
+        )
+        == "unavailable"
+    )
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == [] and values["draft_revision"] == 10
+    assert values["order_stage"] == "collecting_name"
+    assert bot.edit_message_text.await_count == 1
+
+
+async def test_mcp_failure_has_no_partial_mutation() -> None:
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "mcp-failure"}}
+    active = active_detail(revision=6)
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [],
+            "contacts": {"customer_name": "Synthetic"},
+            "quote_snapshot": {"synthetic": True},
+            "draft_revision": 6,
+            "order_stage": "idle",
+        },
+    )
+
+    class FailingMenu(FakeMenu):
+        async def get_dish(self, dish_id):
+            del dish_id
+            raise RuntimeError("synthetic MCP failure")
+
+    bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
+    with pytest.raises(RuntimeError, match="synthetic MCP failure"):
+        await run_catalog_update(
+            service=service,
+            menu_factory=FailingMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="mcp-failure",
+            update_id=110,
+            payload=payload_for(active, CatalogActionKind.INCREMENT),
+            callback_message_id=42,
+        )
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == []
+    assert values["draft_revision"] == 6
+    assert values["quote_snapshot"] == {"synthetic": True}
+    assert values["contacts"] == {"customer_name": "Synthetic"}
+    bot.edit_message_text.assert_not_awaited()
+
+
+async def test_checkout_requires_current_nonempty_cart_and_is_replay_safe() -> None:
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "checkout-entry"}}
+    active = active_cart(revision=11)
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [{"dish_id": str(DISH_ID), "quantity": 2}],
+            "contacts": {"phone": "+34123456789"},
+            "draft_revision": 11,
+            "order_stage": "idle",
+        },
+    )
+    delivery = AsyncMock()
+    args = dict(
+        service=service,
+        menu_factory=FakeMenu,
+        bot=SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock()),
+        chat_id=1,
+        conversation_id="checkout-entry",
+        update_id=120,
+        payload=payload_for(active, CatalogActionKind.CHECKOUT),
+        callback_message_id=42,
+        checkout_delivery=delivery,
+    )
+    assert await run_catalog_update(**args) == "checkout"
+    assert await run_catalog_update(**args) == "replay"
+    delivery.assert_awaited_once()
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == [{"dish_id": str(DISH_ID), "quantity": 2}]
+    assert values["contacts"] == {"phone": "+34123456789"}
+    assert values["draft_revision"] == 11
+    assert CatalogUiState.from_checkpoint(values["catalog_ui"]).active_token is None
+
+    empty_active = active_cart(revision=12)
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": empty_active.to_checkpoint(),
+            "cart": [],
+            "draft_revision": 12,
+            "order_stage": "idle",
+        },
+    )
+    assert (
+        await run_catalog_update(
+            **{
+                **args,
+                "update_id": 121,
+                "payload": payload_for(empty_active, CatalogActionKind.CHECKOUT),
+            }
+        )
+        == "unavailable"
+    )
+    delivery.assert_awaited_once()
+
+
+async def test_concurrent_same_thread_mutations_apply_at_most_one_active_screen() -> (
+    None
+):
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "concurrent-mutation"}}
+    active = active_detail(revision=15)
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [{"dish_id": str(DISH_ID), "quantity": 1}],
+            "draft_revision": 15,
+            "order_stage": "idle",
+        },
+    )
+    bot = SimpleNamespace(
+        send_message=AsyncMock(),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+
+    async def run(kind: CatalogActionKind, update_id: int) -> str:
+        return await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="concurrent-mutation",
+            update_id=update_id,
+            payload=payload_for(active, kind),
+            callback_message_id=42,
+        )
+
+    results = await asyncio.gather(
+        run(CatalogActionKind.INCREMENT, 130),
+        run(CatalogActionKind.DECREMENT, 131),
+    )
+    values = (await graph.aget_state(config)).values
+    assert results.count("delivered") == 1
+    assert set(results) <= {"delivered", "stale", "replay"}
+    assert values["draft_revision"] == 16
+    assert values["cart"] in (
+        [],
+        [{"dish_id": str(DISH_ID), "quantity": 2}],
+    )
+    assert bot.edit_message_text.await_count == 1

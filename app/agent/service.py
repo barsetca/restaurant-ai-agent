@@ -52,6 +52,12 @@ class CatalogCommitResult:
     replayed: bool
 
 
+@dataclass(frozen=True)
+class CatalogCheckoutResult:
+    response: AgentResponse
+    replayed: bool
+
+
 class AgentService:
     def __init__(
         self, graph: AsyncAgentGraph, *, persistence_required: bool = False
@@ -175,18 +181,44 @@ class AgentService:
         conversation_id: str,
         update_id: int | None,
         catalog_ui: dict[str, Any],
+        *,
+        business: dict[str, Any] | None = None,
     ) -> CatalogCommitResult:
+        transition: dict[str, Any] = {"catalog_ui": catalog_ui}
+        if business is not None:
+            transition["business"] = business
         result = await self._graph.ainvoke(
             {
                 "user_message": "",
                 "conversation_id": conversation_id,
                 "update_id": update_id,
-                "catalog_transition": catalog_ui,
+                "catalog_transition": transition,
             },
             config={"configurable": {"thread_id": conversation_id}},
         )
         return CatalogCommitResult(
             state=dict(result), replayed=result.get("intent") == "replay"
+        )
+
+    async def start_catalog_checkout_unlocked(
+        self,
+        conversation_id: str,
+        update_id: int | None,
+        catalog_ui: dict[str, Any],
+    ) -> CatalogCheckoutResult:
+        result = await self._graph.ainvoke(
+            {
+                "user_message": "",
+                "conversation_id": conversation_id,
+                "update_id": update_id,
+                "catalog_order_action": "checkout",
+                "catalog_order_ui": catalog_ui,
+            },
+            config={"configurable": {"thread_id": conversation_id}},
+        )
+        return CatalogCheckoutResult(
+            response=self._result_to_response(result),
+            replayed=result.get("intent") == "replay",
         )
 
     async def acknowledge_catalog_unlocked(
@@ -218,6 +250,10 @@ class AgentService:
                 extra={"exception_type": type(exc).__name__},
             )
             return AgentResponse(FALLBACK_MESSAGE, None, None, "agent_error")
+        return self._result_to_response(result)
+
+    @staticmethod
+    def _result_to_response(result: dict[str, Any]) -> AgentResponse:
         response = result.get("response")
         text = (
             response.strip()

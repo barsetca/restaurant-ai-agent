@@ -1,7 +1,10 @@
 from unittest.mock import AsyncMock, Mock
 
+from langgraph.checkpoint.memory import InMemorySaver
+
 from app.agent.graph import ORDER_PLACEHOLDER_MESSAGE, build_agent_graph
 from app.agent.service import AgentService, build_agent_service
+from app.catalog_ui.models import CatalogUiState
 from app.rag.answer_service import FALLBACK_MESSAGE
 
 
@@ -115,3 +118,47 @@ async def test_compiled_graph_is_created_once_and_reused(monkeypatch) -> None:
 
     builder.assert_called_once_with(None, checkpointer=None)
     assert graph.ainvoke.await_count == 2
+
+
+async def test_catalog_checkout_enters_existing_order_node_atomically_and_replays() -> (
+    None
+):
+    order_dialog = AsyncMock()
+    order_dialog.handle.return_value = {
+        "order_stage": "collecting_name",
+        "checkout_session_id": "session001",
+        "response": "Как вас зовут?",
+        "error_code": None,
+    }
+    graph = build_agent_graph(
+        None, checkpointer=InMemorySaver(), order_dialog=order_dialog
+    )
+    service = AgentService(graph, persistence_required=True)
+    config = {"configurable": {"thread_id": "catalog-checkout"}}
+    await graph.aupdate_state(
+        config,
+        {
+            "cart": [
+                {"dish_id": "11111111-1111-1111-1111-111111111111", "quantity": 2}
+            ],
+            "contacts": {"phone": "+34123456789"},
+            "draft_revision": 4,
+            "order_stage": "idle",
+        },
+    )
+    invalidated = CatalogUiState(active_message_id=42).to_checkpoint()
+    result = await service.start_catalog_checkout_unlocked(
+        "catalog-checkout", 90, invalidated
+    )
+    duplicate = await service.start_catalog_checkout_unlocked(
+        "catalog-checkout", 90, invalidated
+    )
+    assert result.replayed is False and duplicate.replayed is True
+    assert result.response.order_stage == "collecting_name"
+    order_dialog.handle.assert_awaited_once()
+    proposal = order_dialog.handle.await_args.args[0]["action_proposal"]
+    assert proposal["action"] == "checkout"
+    values = (await graph.aget_state(config)).values
+    assert values["catalog_ui"] == invalidated
+    assert values["contacts"] == {"phone": "+34123456789"}
+    assert values["draft_revision"] == 4

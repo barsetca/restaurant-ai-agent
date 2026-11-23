@@ -23,12 +23,15 @@ from app.orders.contracts import (
     CartStateItem,
     OrderActionPlan,
     OrderIntentProposal,
+    ContactData,
+    QuoteSnapshot,
 )
 from app.orders.dialog import (
     CHECKOUT_NOTICE,
     CONFIRMED_MESSAGE,
     OrderDialog,
     _parse_requested_at,
+    _format_summary,
     _validate_address,
     _validate_name,
     _validate_phone,
@@ -625,6 +628,39 @@ async def test_delivery_flow_quote_confirm_and_confirm_is_idempotent() -> None:
     assert state["response"] == CONFIRMED_MESSAGE
     state = apply(state, await order.handle(state))
     assert state["confirmed_order"] == confirmed_order
+
+
+def test_summary_uses_html_escaping_madrid_time_and_consistent_confirmation_help() -> (
+    None
+):
+    snapshot = QuoteSnapshot(
+        items=[
+            {
+                "name": "Суп <&>",
+                "quantity": 1,
+                "unit_price_minor": 1850,
+                "line_total_minor": 1850,
+            }
+        ],
+        subtotal_minor=1850,
+        delivery_fee_minor=350,
+        total_minor=2200,
+        draft_revision=1,
+        fingerprint="a" * 64,
+    )
+    text = _format_summary(
+        snapshot,
+        ContactData(
+            customer_name="<Клиент>",
+            phone="+34600000000",
+            address="Carrer <Major>, 10",
+            requested_at="2026-11-22T20:00:00+01:00",
+        ),
+    )
+    assert "22.11.2026, 20:00" in text
+    assert "T20:00" not in text
+    assert "&lt;Клиент&gt;" in text and "Carrer &lt;Major&gt;" in text
+    assert "кнопкой «Подтвердить»" in text and "«Подтверждаю»" in text
 
 
 @pytest.mark.asyncio

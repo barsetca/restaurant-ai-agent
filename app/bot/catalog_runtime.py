@@ -1,9 +1,13 @@
+import logging
 import secrets
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from time import perf_counter
 from typing import Any, Protocol
 from uuid import UUID
 
-from app.agent.service import AgentService
+from app.agent.service import AgentResponse, AgentService
 from app.bot.catalog_delivery import CatalogDeliveryOutcome, deliver_catalog_screen
 from app.catalog_ui import (
     CatalogActionKind,
@@ -17,7 +21,11 @@ from app.catalog_ui import (
 )
 from app.catalog_ui.rendering import RenderData
 from app.catalog_ui.navigation import CATEGORIES_PAGE_SIZE, normalize_offset
-from app.menu.contracts import CartInspection, CartItemInput
+from app.menu.contracts import CartInspection, CartItemInput, CartQuote, DishDetail
+from app.orders.cart import CartOperationError, add_items, decrement, remove_item
+from app.orders.contracts import CartStateItem
+
+logger = logging.getLogger(__name__)
 
 
 class CatalogMenu(Protocol):
@@ -29,6 +37,7 @@ class CatalogMenu(Protocol):
     ) -> Any: ...
     async def get_dish(self, dish_id: UUID) -> Any: ...
     async def inspect_cart(self, items: list[CartItemInput]) -> CartInspection: ...
+    async def calculate_cart(self, items: list[CartItemInput]) -> CartQuote: ...
 
 
 _NAVIGATION_ACTIONS = {
@@ -42,6 +51,175 @@ _NAVIGATION_ACTIONS = {
     CatalogActionKind.PREVIOUS_PAGE,
 }
 
+_MUTATION_ACTIONS = {
+    CatalogActionKind.INCREMENT,
+    CatalogActionKind.DECREMENT,
+    CatalogActionKind.REMOVE,
+}
+
+
+@dataclass
+class CatalogReadTimings:
+    session_setup: float = 0.0
+    session_shutdown: float = 0.0
+    list_categories: float = 0.0
+    browse_menu: float = 0.0
+    get_dish: float = 0.0
+    inspect_cart: float = 0.0
+    calculate_cart: float = 0.0
+    list_categories_calls: int = 0
+    browse_menu_calls: int = 0
+    get_dish_calls: int = 0
+    inspect_cart_calls: int = 0
+    calculate_cart_calls: int = 0
+
+    @property
+    def tool_calls(self) -> float:
+        return sum(
+            (
+                self.list_categories,
+                self.browse_menu,
+                self.get_dish,
+                self.inspect_cart,
+                self.calculate_cart,
+            )
+        )
+
+    @property
+    def catalog_io(self) -> float:
+        return self.session_setup + self.tool_calls + self.session_shutdown
+
+
+class _TimedCatalogMenu:
+    def __init__(self, menu: CatalogMenu, timings: CatalogReadTimings) -> None:
+        self._menu = menu
+        self._timings = timings
+
+    async def _call(self, name: str, awaitable: Awaitable[Any]) -> Any:
+        started = perf_counter()
+        try:
+            return await awaitable
+        finally:
+            setattr(
+                self._timings,
+                name,
+                getattr(self._timings, name) + perf_counter() - started,
+            )
+            calls = f"{name}_calls"
+            setattr(self._timings, calls, getattr(self._timings, calls) + 1)
+
+    async def list_categories(self) -> Any:
+        return await self._call("list_categories", self._menu.list_categories())
+
+    async def browse_menu(self, category: str, offset: int = 0, limit: int = 5) -> Any:
+        return await self._call(
+            "browse_menu", self._menu.browse_menu(category, offset, limit)
+        )
+
+    async def get_dish(self, dish_id: UUID) -> Any:
+        return await self._call("get_dish", self._menu.get_dish(dish_id))
+
+    async def inspect_cart(self, items: list[CartItemInput]) -> CartInspection:
+        return await self._call("inspect_cart", self._menu.inspect_cart(items))
+
+    async def calculate_cart(self, items: list[CartItemInput]) -> CartQuote:
+        return await self._call("calculate_cart", self._menu.calculate_cart(items))
+
+
+@asynccontextmanager
+async def _timed_menu_session(
+    menu_factory: Callable[[], CatalogMenu], timings: CatalogReadTimings
+) -> AsyncIterator[_TimedCatalogMenu]:
+    context = menu_factory()
+    setup_started = perf_counter()
+    menu = await context.__aenter__()
+    timings.session_setup += perf_counter() - setup_started
+    try:
+        yield _TimedCatalogMenu(menu, timings)
+    except BaseException as exc:
+        shutdown_started = perf_counter()
+        suppressed = await context.__aexit__(type(exc), exc, exc.__traceback__)
+        timings.session_shutdown += perf_counter() - shutdown_started
+        if not suppressed:
+            raise
+    else:
+        shutdown_started = perf_counter()
+        await context.__aexit__(None, None, None)
+        timings.session_shutdown += perf_counter() - shutdown_started
+
+
+def _timing(
+    operation: str,
+    started: float,
+    *,
+    lock_wait: float | None = None,
+    checkpoint_load: float | None = None,
+    mcp_mutation: float | None = None,
+    graph_checkpoint: float | None = None,
+    telegram_delivery: float | None = None,
+    acknowledgement: float | None = None,
+    ui_render: float | None = None,
+    reads: CatalogReadTimings | None = None,
+) -> None:
+    """Emit non-overlapping catalog-runtime phases without request content."""
+    elapsed = perf_counter() - started
+    catalog_io = reads.catalog_io if reads else None
+    exclusive_phases = (
+        lock_wait,
+        checkpoint_load,
+        catalog_io,
+        ui_render,
+        graph_checkpoint,
+        telegram_delivery,
+        acknowledgement,
+    )
+    runtime_overhead = max(
+        0.0, elapsed - sum(value or 0.0 for value in exclusive_phases)
+    )
+    total_ms = round(elapsed * 1000, 2)
+    logger.info(
+        "Catalog callback timing",
+        extra={
+            "operation": operation,
+            # duration_ms remains for existing dashboards; total_ms is the explicit
+            # catalog-runtime envelope. Each phase is measured once only.
+            "duration_ms": total_ms,
+            "total_ms": total_ms,
+            "lock_wait_ms": _milliseconds(lock_wait),
+            "checkpoint_load_ms": _milliseconds(checkpoint_load),
+            "mcp_mutation_ms": _milliseconds(mcp_mutation),
+            "graph_checkpoint_ms": _milliseconds(graph_checkpoint),
+            "telegram_delivery_ms": _milliseconds(telegram_delivery),
+            "acknowledgement_ms": _milliseconds(acknowledgement),
+            "ui_render_ms": _milliseconds(ui_render),
+            "runtime_overhead_ms": _milliseconds(runtime_overhead),
+            "catalog_io_ms": _milliseconds(catalog_io),
+            "mcp_session_setup_ms": _milliseconds(
+                reads.session_setup if reads else None
+            ),
+            "mcp_session_shutdown_ms": _milliseconds(
+                reads.session_shutdown if reads else None
+            ),
+            "mcp_tool_calls_ms": _milliseconds(reads.tool_calls if reads else None),
+            "list_categories_ms": _milliseconds(
+                reads.list_categories if reads else None
+            ),
+            "browse_menu_ms": _milliseconds(reads.browse_menu if reads else None),
+            "get_dish_ms": _milliseconds(reads.get_dish if reads else None),
+            "inspect_cart_ms": _milliseconds(reads.inspect_cart if reads else None),
+            "calculate_cart_ms": _milliseconds(reads.calculate_cart if reads else None),
+            "list_categories_calls": reads.list_categories_calls if reads else None,
+            "browse_menu_calls": reads.browse_menu_calls if reads else None,
+            "get_dish_calls": reads.get_dish_calls if reads else None,
+            "inspect_cart_calls": reads.inspect_cart_calls if reads else None,
+            "calculate_cart_calls": reads.calculate_cart_calls if reads else None,
+        },
+    )
+
+
+def _milliseconds(value: float | None) -> float | None:
+    return round(value * 1000, 2) if value is not None else None
+
 
 def _cart_items(values: dict[str, Any]) -> list[CartItemInput]:
     result: list[CartItemInput] = []
@@ -53,6 +231,80 @@ def _cart_items(values: dict[str, Any]) -> list[CartItemInput]:
         except (TypeError, ValueError):
             continue
     return result
+
+
+def _cart_state(values: dict[str, Any]) -> list[CartStateItem]:
+    return [
+        CartStateItem(dish_id=item.dish_id, quantity=item.quantity)
+        for item in _cart_items(values)
+    ]
+
+
+def _dump_cart(items: list[CartStateItem]) -> list[dict[str, object]]:
+    return [item.model_dump(mode="json") for item in items]
+
+
+def _invalidate_catalog_authority(state: CatalogUiState) -> CatalogUiState:
+    retired = list(state.retired_tokens)
+    if state.active_token:
+        retired.append(state.active_token)
+    if state.pending_render is not None:
+        retired.append(state.pending_render.token)
+    return state.model_copy(
+        update={
+            "active_token": None,
+            "active_actions": [],
+            "pending_render": None,
+            "retired_tokens": retired[-32:],
+        }
+    )
+
+
+async def _mutate_cart(
+    menu: CatalogMenu,
+    values: dict[str, Any],
+    action: Any,
+) -> tuple[dict[str, Any], dict[str, Any], DishDetail | None]:
+    if values.get("order_stage", "idle") not in {"idle", "editing_cart"}:
+        raise CartOperationError("Сначала завершите текущее оформление.")
+    if not action.target:
+        raise CartOperationError("Блюдо не указано.")
+    dish_id = UUID(action.target)
+    cart = _cart_state(values)
+    dish_name: str | None = None
+    prefetched_dish: DishDetail | None = None
+    if action.kind is CatalogActionKind.INCREMENT:
+        dish = await menu.get_dish(dish_id)
+        if not dish.available:
+            raise CartOperationError("Блюдо сейчас недоступно.")
+        dish_name = dish.name
+        prefetched_dish = dish
+        changed = add_items(cart, [CartStateItem(dish_id=dish_id, quantity=1)])
+    elif action.kind is CatalogActionKind.DECREMENT:
+        changed = decrement(cart, dish_id)
+    elif action.kind is CatalogActionKind.REMOVE:
+        changed = remove_item(cart, dish_id)
+    else:  # pragma: no cover - guarded by _MUTATION_ACTIONS
+        raise CartOperationError("Действие с корзиной недоступно.")
+    revision = int(values.get("draft_revision", 0)) + 1
+    business = {
+        "cart": _dump_cart(changed),
+        "quote_snapshot": None,
+        "confirmed_order": None,
+        "draft_revision": revision,
+        "order_stage": (
+            "editing_cart" if values.get("order_stage") == "editing_cart" else "idle"
+        ),
+        "last_referenced_dish_id": str(dish_id),
+        "pending_action": None,
+        "pending_batch": None,
+        "candidates": [],
+    }
+    if dish_name is not None:
+        business["last_referenced_dish_name"] = dish_name
+    updated = dict(values)
+    updated.update(business)
+    return updated, business, prefetched_dish
 
 
 def _fresh_token(state: CatalogUiState) -> str:
@@ -70,12 +322,32 @@ async def _render_data(
     menu: CatalogMenu,
     state: CatalogUiState,
     values: dict[str, Any],
+    *,
+    prefetched_dish: DishDetail | None = None,
 ) -> tuple[CatalogUiState, RenderData]:
     cart_items = _cart_items(values)
     cart = await menu.inspect_cart(cart_items)
+    quote = None
+    delivery_fee_minor = None
+    total_minor = None
+    if (
+        state.requested_screen is CatalogScreen.CART
+        and cart_items
+        and not cart.has_unavailable_items
+    ):
+        quote = await menu.calculate_cart(cart_items)
+        quote_snapshot = values.get("quote_snapshot")
+        if (
+            isinstance(quote_snapshot, dict)
+            and quote_snapshot.get("draft_revision") == values.get("draft_revision")
+            and isinstance(quote_snapshot.get("delivery_fee_minor"), int)
+            and isinstance(quote_snapshot.get("total_minor"), int)
+        ):
+            delivery_fee_minor = quote_snapshot["delivery_fee_minor"]
+            total_minor = quote_snapshot["total_minor"]
     quantities = {str(item.dish_id): item.quantity for item in cart_items}
     if state.requested_screen is CatalogScreen.HOME:
-        return state, RenderData(cart=cart)
+        return state, RenderData(cart=cart, cart_quote=quote)
     if state.requested_screen is CatalogScreen.CATEGORIES:
         categories = await menu.list_categories()
         state = state.model_copy(
@@ -87,7 +359,7 @@ async def _render_data(
                 )
             }
         )
-        return state, RenderData(categories=categories, cart=cart)
+        return state, RenderData(categories=categories, cart=cart, cart_quote=quote)
     if state.requested_screen is CatalogScreen.DISH_LIST:
         category = state.category_id
         if not category:
@@ -97,13 +369,31 @@ async def _render_data(
             recovered_offset = max(0, state.offset - 5)
             page = await menu.browse_menu(category, recovered_offset, 5)
             state = state.model_copy(update={"offset": recovered_offset})
-        return state, RenderData(menu_page=page, cart=cart, cart_quantities=quantities)
+        return state, RenderData(
+            menu_page=page,
+            cart=cart,
+            cart_quote=quote,
+            cart_quantities=quantities,
+        )
     if state.requested_screen is CatalogScreen.DISH_DETAIL:
         if not state.selected_dish_id:
             raise ValueError("catalog dish is missing")
-        dish = await menu.get_dish(UUID(state.selected_dish_id))
-        return state, RenderData(dish=dish, cart=cart, cart_quantities=quantities)
-    return state, RenderData(cart=cart)
+        selected_dish_id = UUID(state.selected_dish_id)
+        dish = (
+            prefetched_dish
+            if prefetched_dish is not None
+            and prefetched_dish.dish_id == selected_dish_id
+            else await menu.get_dish(selected_dish_id)
+        )
+        return state, RenderData(
+            dish=dish, cart=cart, cart_quote=quote, cart_quantities=quantities
+        )
+    return state, RenderData(
+        cart=cart,
+        cart_quote=quote,
+        delivery_fee_minor=delivery_fee_minor,
+        total_minor=total_minor,
+    )
 
 
 async def run_catalog_update(
@@ -117,10 +407,38 @@ async def run_catalog_update(
     payload: object | None = None,
     callback_message_id: int | None = None,
     recovery: bool = False,
+    checkout_delivery: Callable[[AgentResponse], Awaitable[object]] | None = None,
 ) -> str:
     """Run prepare/delivery/ack under AgentService's single thread lock."""
+    started = perf_counter()
+    lock_wait_started = started
+    business: dict[str, Any] | None = None
+    mcp_mutation = 0.0
+    reads = CatalogReadTimings()
+    ui_render = 0.0
+    rendered_data: tuple[CatalogUiState, RenderData] | None = None
     async with service.thread_lifecycle(conversation_id):
+        lock_wait = perf_counter() - lock_wait_started
+        checkpoint_started = perf_counter()
         values = await service.checkpoint_values_unlocked(conversation_id)
+        checkpoint_load = perf_counter() - checkpoint_started
+        if update_id is not None:
+            processed_ids = {
+                item.get("update_id")
+                for item in values.get("processed_updates", [])
+                if isinstance(item, dict)
+            }
+            highest = values.get("highest_update_id")
+            if update_id in processed_ids or (
+                isinstance(highest, int) and update_id <= highest
+            ):
+                _timing(
+                    "catalog_replay",
+                    started,
+                    lock_wait=lock_wait,
+                    checkpoint_load=checkpoint_load,
+                )
+                return "replay"
         state = CatalogUiState.from_checkpoint(values.get("catalog_ui"))
         if recovery:
             retired = list(state.retired_tokens)
@@ -150,23 +468,90 @@ async def run_catalog_update(
                 draft_revision=values.get("draft_revision"),
             )
             if action is None:
-                return "stale"
-            if action.kind not in _NAVIGATION_ACTIONS:
-                committed = await service.commit_catalog_unlocked(
-                    conversation_id, update_id, state.to_checkpoint()
+                _timing(
+                    "catalog_stale",
+                    started,
+                    lock_wait=lock_wait,
+                    checkpoint_load=checkpoint_load,
                 )
-                return "replay" if committed.replayed else "unavailable"
-            total_items = None
-            if state.active_screen is CatalogScreen.CATEGORIES and action.kind in {
-                CatalogActionKind.NEXT_PAGE,
-                CatalogActionKind.PREVIOUS_PAGE,
-            }:
-                async with menu_factory() as menu:
-                    total_items = len((await menu.list_categories()).categories)
-            state = navigate(state, action, total_items=total_items)
+                return "stale"
+            if action.kind is CatalogActionKind.QUANTITY_NOOP:
+                _timing(
+                    "catalog_quantity_noop",
+                    started,
+                    lock_wait=lock_wait,
+                    checkpoint_load=checkpoint_load,
+                )
+                return "noop"
+            if action.kind is CatalogActionKind.CHECKOUT:
+                if checkout_delivery is None or not _cart_items(values):
+                    return "unavailable"
+                invalidated = _invalidate_catalog_authority(state)
+                checkout = await service.start_catalog_checkout_unlocked(
+                    conversation_id,
+                    update_id,
+                    invalidated.to_checkpoint(),
+                )
+                if checkout.replayed:
+                    _timing(
+                        "catalog_checkout_replay",
+                        started,
+                        lock_wait=lock_wait,
+                        checkpoint_load=checkpoint_load,
+                    )
+                    return "replay"
+                delivery_started = perf_counter()
+                await checkout_delivery(checkout.response)
+                _timing(
+                    "catalog_checkout",
+                    started,
+                    lock_wait=lock_wait,
+                    checkpoint_load=checkpoint_load,
+                    telegram_delivery=perf_counter() - delivery_started,
+                )
+                return "checkout"
+            if action.kind in _MUTATION_ACTIONS:
+                try:
+                    async with _timed_menu_session(menu_factory, reads) as menu:
+                        values, business, prefetched_dish = await _mutate_cart(
+                            menu, values, action
+                        )
+                        # The post-mutation screen still performs fresh authoritative
+                        # reads, but reuses this one gateway session instead of paying
+                        # a second subprocess/connection setup on every +/- tap.
+                        rendered_data = await _render_data(
+                            menu,
+                            state,
+                            values,
+                            prefetched_dish=prefetched_dish,
+                        )
+                    # Compatibility aggregate for the established LIVE dashboard.
+                    # Detailed setup/tool/shutdown children below must not be added
+                    # to this parent again when interpreting total_ms.
+                    mcp_mutation = reads.catalog_io
+                except (CartOperationError, TypeError, ValueError):
+                    _timing(
+                        "catalog_mutation_rejected",
+                        started,
+                        lock_wait=lock_wait,
+                        checkpoint_load=checkpoint_load,
+                        reads=reads,
+                    )
+                    return "unavailable"
+            elif action.kind not in _NAVIGATION_ACTIONS:
+                return "unavailable"
+            if action.kind in _NAVIGATION_ACTIONS:
+                # Category offsets are clamped by _render_data using the single
+                # authoritative list_categories result. Reading it here as well
+                # previously created a second stdio session and duplicate tool call.
+                state = navigate(state, action, total_items=None)
 
-        async with menu_factory() as menu:
-            state, data = await _render_data(menu, state, values)
+        if rendered_data is None:
+            async with _timed_menu_session(menu_factory, reads) as menu:
+                state, data = await _render_data(menu, state, values)
+        else:
+            state, data = rendered_data
+        ui_render_started = perf_counter()
         rendered = render_screen(state, data)
         prepared = prepare_render(
             state,
@@ -178,14 +563,30 @@ async def run_catalog_update(
                 else None
             ),
         )
+        ui_render = perf_counter() - ui_render_started
+        checkpoint_save_started = perf_counter()
         committed = await service.commit_catalog_unlocked(
-            conversation_id, update_id, prepared.to_checkpoint()
+            conversation_id,
+            update_id,
+            prepared.to_checkpoint(),
+            business=business if not recovery else None,
         )
+        checkpoint_save = perf_counter() - checkpoint_save_started
         if committed.replayed:
+            _timing(
+                "catalog_replay",
+                started,
+                lock_wait=lock_wait,
+                checkpoint_load=checkpoint_load,
+                graph_checkpoint=checkpoint_save,
+                ui_render=ui_render,
+                reads=reads,
+            )
             return "replay"
         pending = prepared.pending_render
         if pending is None:  # pragma: no cover - prepare_render invariant
             raise RuntimeError("catalog pending render is missing")
+        delivery_started = perf_counter()
         delivered = await deliver_catalog_screen(
             bot,
             chat_id=chat_id,
@@ -197,12 +598,37 @@ async def run_catalog_update(
             # navigation remains edit-first.
             active_message_id=None if recovery else state.active_message_id,
         )
+        telegram_delivery = perf_counter() - delivery_started
         if delivered.outcome is not CatalogDeliveryOutcome.SUCCESS:
+            _timing(
+                "catalog_delivery_unknown",
+                started,
+                lock_wait=lock_wait,
+                checkpoint_load=checkpoint_load,
+                mcp_mutation=mcp_mutation,
+                graph_checkpoint=checkpoint_save,
+                telegram_delivery=telegram_delivery,
+                ui_render=ui_render,
+                reads=reads,
+            )
             return "unknown"
         acknowledged = acknowledge_render(
             prepared, token=pending.token, message_id=delivered.message_id
         )
+        acknowledgement_started = perf_counter()
         await service.acknowledge_catalog_unlocked(
             conversation_id, acknowledged.to_checkpoint()
+        )
+        _timing(
+            "catalog_mutation" if business is not None else "catalog_navigation",
+            started,
+            lock_wait=lock_wait,
+            checkpoint_load=checkpoint_load,
+            mcp_mutation=mcp_mutation,
+            graph_checkpoint=checkpoint_save,
+            telegram_delivery=telegram_delivery,
+            acknowledgement=perf_counter() - acknowledgement_started,
+            ui_render=ui_render,
+            reads=reads,
         )
         return "delivered"

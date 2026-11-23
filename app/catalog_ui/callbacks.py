@@ -65,6 +65,7 @@ def resolve_callback(
     if state.pending_render is not None and action.kind in {
         CatalogActionKind.INCREMENT,
         CatalogActionKind.DECREMENT,
+        CatalogActionKind.QUANTITY_NOOP,
     }:
         return None
     if action.requires_acknowledged_screen and (

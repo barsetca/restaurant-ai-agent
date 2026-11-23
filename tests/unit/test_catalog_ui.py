@@ -21,7 +21,9 @@ from app.catalog_ui.rendering import (
 from app.menu.contracts import (
     BrowseMenuItem,
     BrowseMenuResult,
+    CartLine,
     CartInspection,
+    CartQuote,
     CategoryList,
     CategorySummary,
     DishDetail,
@@ -208,6 +210,15 @@ def test_render_dish_list_escapes_price_quantity_and_pagination() -> None:
     )
     assert format_eur(5) == "0,05 €"
     assert format_eur(5, "USD") == "Цена недоступна"
+    dish_rows = [
+        row
+        for row in rendered.rows
+        if any(button.action.kind is CatalogActionKind.OPEN_DISH for button in row)
+    ]
+    assert len(dish_rows) == 1
+    assert [button.action.kind for button in dish_rows[0]] == [
+        CatalogActionKind.OPEN_DISH
+    ]
 
 
 def test_render_detail_uses_only_provided_optional_facts() -> None:
@@ -255,6 +266,71 @@ def test_render_cart_checkout_state(cart: CartInspection, available: bool) -> No
         assert "missing" in rendered.text
 
 
+def test_cart_uses_authoritative_quote_and_has_line_mutations() -> None:
+    state = CatalogUiState(
+        active_screen=CatalogScreen.CART, requested_screen=CatalogScreen.CART
+    )
+    quote = CartQuote(
+        items=[
+            CartLine(
+                dish_id=DISH_ID,
+                name="Суп & хлеб",
+                quantity=2,
+                unit_price_minor=1000,
+                line_total_minor=2000,
+            )
+        ],
+        subtotal_minor=2000,
+    )
+    rendered = render_screen(state, RenderData(cart=inspection(), cart_quote=quote))
+    assert "10,00 € — 20,00 €" in rendered.text
+    assert "Сумма блюд: 20,00 €" in rendered.text
+    actions = [button.action.kind for row in rendered.rows for button in row]
+    assert CatalogActionKind.INCREMENT in actions
+    assert CatalogActionKind.DECREMENT in actions
+    assert CatalogActionKind.REMOVE in actions
+    with_total = render_screen(
+        state,
+        RenderData(
+            cart=inspection(),
+            cart_quote=quote,
+            delivery_fee_minor=350,
+            total_minor=2350,
+        ),
+    )
+    assert "Доставка: 3,50 €" in with_total.text
+    assert "Итого: 23,50 €" in with_total.text
+
+
+def test_quantity_controls_have_an_inert_current_quantity_button() -> None:
+    state = CatalogUiState(
+        active_screen=CatalogScreen.DISH_DETAIL,
+        requested_screen=CatalogScreen.DISH_DETAIL,
+        selected_dish_id=str(DISH_ID),
+    )
+    rendered = render_screen(
+        state,
+        RenderData(
+            dish=DishDetail(
+                dish_id=DISH_ID,
+                name="Суп",
+                category="Супы",
+                dietary_tags=[],
+                price_minor=1000,
+                currency="EUR",
+                description="Описание",
+                ingredients=[],
+                allergens=[],
+                available=True,
+            ),
+            cart_quantities={str(DISH_ID): 2},
+        ),
+    )
+    assert [button.label for button in rendered.rows[0]] == ["−", "2", "+"]
+    assert rendered.rows[0][1].action.kind is CatalogActionKind.QUANTITY_NOOP
+    assert rendered.rows[0][1].action.requires_acknowledged_screen is True
+
+
 def test_long_values_are_bounded_and_escaped() -> None:
     state = navigate(CatalogUiState(), action(CatalogActionKind.OPEN_CATEGORIES))
     data = RenderData(
@@ -265,7 +341,7 @@ def test_long_values_are_bounded_and_escaped() -> None:
         )
     )
     rendered = render_screen(state, data)
-    assert len(rendered.rows[0][0].label) <= 64
+    assert rendered.rows[0][0].label == "<&" + "я" * 200 + " · 1"
 
 
 def test_callback_round_trip_and_strict_rejection() -> None:
@@ -313,15 +389,32 @@ def test_two_phase_registry_ack_and_stale_isolation() -> None:
 
 def test_future_mutation_is_declarative_and_does_not_touch_cart() -> None:
     state = CatalogUiState(
-        active_screen=CatalogScreen.DISH_LIST,
-        requested_screen=CatalogScreen.DISH_LIST,
+        active_screen=CatalogScreen.DISH_DETAIL,
+        requested_screen=CatalogScreen.DISH_DETAIL,
         category_id="Супы",
+        selected_dish_id=str(DISH_ID),
     )
     cart = [{"dish_id": str(OTHER_ID), "quantity": 3}]
     original = deepcopy(cart)
     prepared = prepare_render(
         state,
-        render_screen(state, RenderData(menu_page=page())),
+        render_screen(
+            state,
+            RenderData(
+                dish=DishDetail(
+                    dish_id=DISH_ID,
+                    name="Суп",
+                    category="Супы",
+                    dietary_tags=[],
+                    price_minor=1000,
+                    currency="EUR",
+                    description="Описание",
+                    ingredients=[],
+                    allergens=[],
+                    available=True,
+                )
+            ),
+        ),
         token="token001",
         draft_revision=12,
     )
@@ -472,14 +565,27 @@ def test_mutation_blocked_during_pending_but_navigation_allowed(
     }
     before = deepcopy(order)
     state = CatalogUiState(
-        active_screen=CatalogScreen.DISH_LIST,
-        requested_screen=CatalogScreen.DISH_LIST,
+        active_screen=CatalogScreen.DISH_DETAIL,
+        requested_screen=CatalogScreen.DISH_DETAIL,
         category_id="cat",
+        selected_dish_id=str(DISH_ID),
+    )
+    detail = DishDetail(
+        dish_id=DISH_ID,
+        name="Суп",
+        category="cat",
+        dietary_tags=[],
+        price_minor=1000,
+        currency="EUR",
+        description="Описание",
+        ingredients=[],
+        allergens=[],
+        available=True,
     )
     active = acknowledge_render(
         prepare_render(
             state,
-            render_screen(state, RenderData(menu_page=page())),
+            render_screen(state, RenderData(dish=detail)),
             token="token001",
             draft_revision=12,
         ),
@@ -492,7 +598,7 @@ def test_mutation_blocked_during_pending_but_navigation_allowed(
     navigation_index = next(
         i
         for i, a in enumerate(active.active_actions)
-        if a.kind is CatalogActionKind.OPEN_DISH
+        if a.kind is CatalogActionKind.BACK
     )
     mutation_payload = encode_callback("token001", mutation_index)
     nav_payload = encode_callback("token001", navigation_index)
@@ -502,7 +608,7 @@ def test_mutation_blocked_during_pending_but_navigation_allowed(
     )
     pending = prepare_render(
         active,
-        render_screen(active, RenderData(menu_page=page())),
+        render_screen(active, RenderData(dish=detail)),
         token="token002",
         draft_revision=12,
     )

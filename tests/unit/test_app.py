@@ -1,4 +1,5 @@
 import httpx
+import pytest
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 
@@ -62,6 +63,10 @@ async def test_telegram_without_faq_builds_safe_agent_once(monkeypatch) -> None:
     build_faq_runtime = Mock()
     checkpointer = object()
     checkpoint_closed = False
+    mcp_manager = Mock()
+    mcp_manager.start = AsyncMock()
+    mcp_manager.close = AsyncMock()
+    manager_factory = Mock(return_value=mcp_manager)
 
     @asynccontextmanager
     async def open_checkpoint_saver(database_url):
@@ -83,6 +88,7 @@ async def test_telegram_without_faq_builds_safe_agent_once(monkeypatch) -> None:
     monkeypatch.setattr("app.main.build_faq_runtime", build_faq_runtime)
     monkeypatch.setattr("app.main.open_checkpoint_saver", open_checkpoint_saver)
     monkeypatch.setattr("app.main.checkpoint_is_ready", checkpoint_ready)
+    monkeypatch.setattr("app.main.PersistentMenuMcpManager", manager_factory)
 
     settings = Settings(
         _env_file=None,
@@ -114,10 +120,50 @@ async def test_telegram_without_faq_builds_safe_agent_once(monkeypatch) -> None:
         ],
     )
     assert callable(build_telegram_application.call_args.kwargs["catalog_menu_factory"])
+    manager_factory.assert_called_once()
+    mcp_manager.start.assert_awaited_once_with()
     start_polling.assert_awaited_once_with(telegram_application)
     stop_polling.assert_awaited_once_with(telegram_application)
+    mcp_manager.close.assert_awaited_once_with()
     checkpoint_ready.assert_awaited_once_with(checkpointer)
     assert checkpoint_closed is True
+
+
+async def test_telegram_polling_does_not_start_when_required_mcp_startup_fails(
+    monkeypatch,
+) -> None:
+    engine = Mock()
+    engine.dispose = AsyncMock()
+    checkpointer = object()
+
+    @asynccontextmanager
+    async def open_checkpoint_saver(_database_url):
+        yield checkpointer
+
+    manager = Mock()
+    manager.start = AsyncMock(side_effect=RuntimeError("synthetic MCP startup"))
+    manager.close = AsyncMock()
+    monkeypatch.setattr("app.main.create_engine", Mock(return_value=engine))
+    monkeypatch.setattr("app.main.open_checkpoint_saver", open_checkpoint_saver)
+    monkeypatch.setattr("app.main.checkpoint_is_ready", AsyncMock(return_value=True))
+    monkeypatch.setattr("app.main.PersistentMenuMcpManager", Mock(return_value=manager))
+    start_polling = AsyncMock()
+    monkeypatch.setattr("app.main.start_polling", start_polling)
+
+    settings = Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token="123456:synthetic-token",
+        thread_id_hmac_secret="synthetic-hmac-secret-at-least-32-characters",
+    )
+    app = create_app(settings)
+    with pytest.raises(RuntimeError, match="MCP startup"):
+        async with app.router.lifespan_context(app):
+            pass
+
+    start_polling.assert_not_awaited()
+    manager.close.assert_awaited_once_with()
+    engine.dispose.assert_awaited_once_with()
 
 
 async def test_telegram_startup_fails_closed_when_checkpoint_schema_is_unavailable(

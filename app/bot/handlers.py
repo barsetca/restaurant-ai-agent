@@ -208,15 +208,21 @@ async def safe_send_reply(
     text: str,
     *,
     reply_markup: InlineKeyboardMarkup | None = None,
+    parse_mode: str | None = None,
     operation: str,
 ) -> bool:
     for attempt in range(1, _CONNECT_RETRY_ATTEMPTS + 1):
         started = perf_counter()
         try:
+            kwargs: dict[str, object] = {}
+            if parse_mode is not None:
+                kwargs["parse_mode"] = parse_mode
+            if reply_markup is not None:
+                kwargs["reply_markup"] = reply_markup
             if reply_markup is None:
-                await target.reply_text(text)
+                await target.reply_text(text, **kwargs)
             else:
-                await target.reply_text(text, reply_markup=reply_markup)
+                await target.reply_text(text, **kwargs)
         except Exception as exc:
             retry = (
                 _is_pre_delivery_connect_error(exc)
@@ -290,6 +296,9 @@ async def _serialized_agent_delivery(
             target,
             result.text,
             reply_markup=_response_markup(result),
+            parse_mode="HTML"
+            if result.order_stage == "awaiting_confirmation"
+            else None,
             operation=operation,
         )
 
@@ -414,6 +423,7 @@ async def catalog_callback_handler(
     query = update.callback_query
     if query is None:
         return
+    received_at = perf_counter()
     valid = decode_callback(getattr(query, "data", None)) is not None
     try:
         await query.answer(None if valid else "Кнопка устарела. Откройте «Меню» снова.")
@@ -423,6 +433,15 @@ async def catalog_callback_handler(
             extra={
                 "exception_type": type(exc).__name__,
                 "operation": "catalog_callback_ack",
+            },
+        )
+    else:
+        logger.info(
+            "Telegram catalog callback acknowledged",
+            extra={
+                "operation": "catalog_callback_ack",
+                "valid": valid,
+                "duration_ms": round((perf_counter() - received_at) * 1000, 2),
             },
         )
     if not valid or query.message is None:
@@ -439,8 +458,20 @@ async def catalog_callback_handler(
     ):
         return
     service, conversation_id = identity
+
+    async def deliver_checkout(result: AgentResponse) -> object:
+        return await safe_send_reply(
+            query.message,
+            result.text,
+            reply_markup=_response_markup(result),
+            parse_mode="HTML"
+            if result.order_stage == "awaiting_confirmation"
+            else None,
+            operation="catalog_checkout",
+        )
+
     try:
-        await run_catalog_update(
+        outcome = await run_catalog_update(
             service=service,
             menu_factory=menu_factory,
             bot=bot,
@@ -449,6 +480,15 @@ async def catalog_callback_handler(
             update_id=getattr(update, "update_id", None),
             payload=query.data,
             callback_message_id=getattr(query.message, "message_id", None),
+            checkout_delivery=deliver_checkout,
+        )
+        logger.info(
+            "Telegram catalog callback completed",
+            extra={
+                "operation": "catalog_callback",
+                "outcome": outcome,
+                "duration_ms": round((perf_counter() - received_at) * 1000, 2),
+            },
         )
     except Exception as exc:
         logger.error(

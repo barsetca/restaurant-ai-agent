@@ -126,6 +126,14 @@ def build_agent_graph(
             return {"intent": "replay", "response": response, "error_code": error_code}
         if isinstance(state.get("catalog_transition"), dict):
             return {"intent": "catalog"}
+        if state.get("catalog_order_action") == "checkout":
+            return {
+                "intent": "order",
+                "action_proposal": OrderIntentProposal(action="checkout").model_dump(
+                    mode="json"
+                ),
+                "turn_count": state.get("turn_count", 0) + 1,
+            }
         if order_dialog is not None:
             intent, proposal = await order_dialog.classify(state)
             changes: dict[str, Any] = {
@@ -181,13 +189,22 @@ def build_agent_graph(
 
     async def order_node(state: AgentState) -> dict[str, Any]:
         if order_dialog is None:
-            return await order_placeholder_node(state)
-        changes = await order_dialog.handle(state)
+            changes = {
+                "response": ORDER_PLACEHOLDER_MESSAGE,
+                "error_code": None,
+            }
+        else:
+            changes = await order_dialog.handle(state)
         if (
             state.get("pending_clarification")
             and "pending_clarification" not in changes
         ):
             changes["pending_clarification"] = None
+        catalog_order_ui = state.get("catalog_order_ui")
+        if isinstance(catalog_order_ui, dict):
+            changes["catalog_ui"] = catalog_order_ui
+        changes["catalog_order_action"] = None
+        changes["catalog_order_ui"] = None
         return record_update(state, changes)
 
     async def unknown_node(state: AgentState) -> dict[str, Any]:
@@ -213,12 +230,33 @@ def build_agent_graph(
         transition = state.get("catalog_transition")
         if not isinstance(transition, dict):
             return {"response": FALLBACK_MESSAGE, "error_code": "catalog_invalid"}
+        catalog_ui = transition.get("catalog_ui")
+        if not isinstance(catalog_ui, dict):
+            # Backward-compatible shape used by accepted A3.3 checkpoints/tests.
+            catalog_ui = transition
         changes: dict[str, Any] = {
-            "catalog_ui": transition,
+            "catalog_ui": catalog_ui,
             "catalog_transition": None,
             "response": "Каталог обновлён.",
             "error_code": None,
         }
+        business = transition.get("business")
+        if isinstance(business, dict):
+            allowed = {
+                "cart",
+                "quote_snapshot",
+                "confirmed_order",
+                "draft_revision",
+                "order_stage",
+                "last_referenced_dish_id",
+                "last_referenced_dish_name",
+                "pending_action",
+                "pending_batch",
+                "candidates",
+            }
+            changes.update(
+                {key: value for key, value in business.items() if key in allowed}
+            )
         update_id = state.get("update_id")
         if update_id is not None:
             processed = list(state.get("processed_updates", []))

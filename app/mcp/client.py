@@ -4,6 +4,7 @@ import sys
 from contextlib import AsyncExitStack
 from types import TracebackType
 from typing import Any, Self
+from time import perf_counter
 from uuid import UUID
 
 from mcp import Client
@@ -121,23 +122,41 @@ class MenuMcpClient:
         return sorted(tool.name for tool in result.tools)
 
     async def _call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        started = perf_counter()
+        outcome = "success"
         try:
-            async with asyncio.timeout(self._tool_timeout_seconds):
-                result = await self._connected_client().call_tool(name, arguments)
-        except TimeoutError as exc:
-            logger.warning("Menu MCP tool call timed out", extra={"endpoint": name})
-            raise MenuMcpTimeoutError("Menu MCP request timed out") from exc
-        except Exception as exc:
-            logger.error(
-                "Menu MCP protocol call failed",
-                extra={"endpoint": name, "exception_type": type(exc).__name__},
+            try:
+                async with asyncio.timeout(self._tool_timeout_seconds):
+                    result = await self._connected_client().call_tool(name, arguments)
+            except TimeoutError as exc:
+                outcome = "timeout"
+                logger.warning("Menu MCP tool call timed out", extra={"endpoint": name})
+                raise MenuMcpTimeoutError("Menu MCP request timed out") from exc
+            except Exception as exc:
+                outcome = "protocol_error"
+                logger.error(
+                    "Menu MCP protocol call failed",
+                    extra={"endpoint": name, "exception_type": type(exc).__name__},
+                )
+                raise MenuMcpProtocolError("Menu MCP protocol call failed") from exc
+            if result.is_error:
+                outcome = "tool_error"
+                raise MenuMcpToolError("Menu MCP tool rejected the request")
+            if not isinstance(result.structured_content, dict):
+                outcome = "protocol_error"
+                raise MenuMcpProtocolError("Menu MCP returned invalid structured data")
+            return result.structured_content
+        finally:
+            logger.info(
+                "Menu MCP tool execution completed",
+                extra={
+                    "endpoint": name,
+                    "outcome": outcome,
+                    "mcp_tool_execution_ms": round(
+                        (perf_counter() - started) * 1000, 2
+                    ),
+                },
             )
-            raise MenuMcpProtocolError("Menu MCP protocol call failed") from exc
-        if result.is_error:
-            raise MenuMcpToolError("Menu MCP tool rejected the request")
-        if not isinstance(result.structured_content, dict):
-            raise MenuMcpProtocolError("Menu MCP returned invalid structured data")
-        return result.structured_content
 
     async def search_menu(
         self,
