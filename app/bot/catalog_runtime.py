@@ -57,6 +57,26 @@ _MUTATION_ACTIONS = {
     CatalogActionKind.REMOVE,
 }
 
+_CHECKOUT_STAGES = {
+    "collecting_name",
+    "collecting_phone",
+    "collecting_address",
+    "collecting_time",
+    "collecting_edit_name",
+    "collecting_edit_phone",
+    "collecting_edit_address",
+    "collecting_edit_time",
+    "awaiting_date_selection",
+    "awaiting_slot_selection",
+    "awaiting_edit_date_selection",
+    "awaiting_edit_slot_selection",
+    "awaiting_time_confirmation",
+    "awaiting_edit_time_confirmation",
+    "awaiting_confirmation",
+    "awaiting_edit_choice",
+    "editing_cart",
+}
+
 
 @dataclass
 class CatalogReadTimings:
@@ -265,7 +285,11 @@ async def _mutate_cart(
     values: dict[str, Any],
     action: Any,
 ) -> tuple[dict[str, Any], dict[str, Any], DishDetail | None]:
-    if values.get("order_stage", "idle") not in {"idle", "editing_cart"}:
+    suspended = values.get("checkout_suspended") is True
+    if (
+        values.get("order_stage", "idle") not in {"idle", "editing_cart"}
+        and not suspended
+    ):
         raise CartOperationError("Сначала завершите текущее оформление.")
     if not action.target:
         raise CartOperationError("Блюдо не указано.")
@@ -292,7 +316,9 @@ async def _mutate_cart(
         "quote_snapshot": None,
         "confirmed_order": None,
         "draft_revision": revision,
-        "order_stage": (
+        "order_stage": values.get("order_stage", "idle")
+        if suspended
+        else (
             "editing_cart" if values.get("order_stage") == "editing_cart" else "idle"
         ),
         "last_referenced_dish_id": str(dish_id),
@@ -330,6 +356,7 @@ async def _render_data(
     quote = None
     delivery_fee_minor = None
     total_minor = None
+    checkout_suspended = values.get("checkout_suspended") is True
     if (
         state.requested_screen is CatalogScreen.CART
         and cart_items
@@ -347,7 +374,9 @@ async def _render_data(
             total_minor = quote_snapshot["total_minor"]
     quantities = {str(item.dish_id): item.quantity for item in cart_items}
     if state.requested_screen is CatalogScreen.HOME:
-        return state, RenderData(cart=cart, cart_quote=quote)
+        return state, RenderData(
+            cart=cart, cart_quote=quote, checkout_suspended=checkout_suspended
+        )
     if state.requested_screen is CatalogScreen.CATEGORIES:
         categories = await menu.list_categories()
         state = state.model_copy(
@@ -359,7 +388,12 @@ async def _render_data(
                 )
             }
         )
-        return state, RenderData(categories=categories, cart=cart, cart_quote=quote)
+        return state, RenderData(
+            categories=categories,
+            cart=cart,
+            cart_quote=quote,
+            checkout_suspended=checkout_suspended,
+        )
     if state.requested_screen is CatalogScreen.DISH_LIST:
         category = state.category_id
         if not category:
@@ -374,6 +408,7 @@ async def _render_data(
             cart=cart,
             cart_quote=quote,
             cart_quantities=quantities,
+            checkout_suspended=checkout_suspended,
         )
     if state.requested_screen is CatalogScreen.DISH_DETAIL:
         if not state.selected_dish_id:
@@ -386,13 +421,18 @@ async def _render_data(
             else await menu.get_dish(selected_dish_id)
         )
         return state, RenderData(
-            dish=dish, cart=cart, cart_quote=quote, cart_quantities=quantities
+            dish=dish,
+            cart=cart,
+            cart_quote=quote,
+            cart_quantities=quantities,
+            checkout_suspended=checkout_suspended,
         )
     return state, RenderData(
         cart=cart,
         cart_quote=quote,
         delivery_fee_minor=delivery_fee_minor,
         total_minor=total_minor,
+        checkout_suspended=checkout_suspended,
     )
 
 
@@ -407,6 +447,7 @@ async def run_catalog_update(
     payload: object | None = None,
     callback_message_id: int | None = None,
     recovery: bool = False,
+    recovery_screen: CatalogScreen = CatalogScreen.HOME,
     checkout_delivery: Callable[[AgentResponse], Awaitable[object]] | None = None,
 ) -> str:
     """Run prepare/delivery/ack under AgentService's single thread lock."""
@@ -441,6 +482,32 @@ async def run_catalog_update(
                 return "replay"
         state = CatalogUiState.from_checkpoint(values.get("catalog_ui"))
         if recovery:
+            current_stage = values.get("order_stage", "idle")
+            if (
+                current_stage in _CHECKOUT_STAGES
+                and values.get("checkout_suspended") is not True
+            ):
+                business = {
+                    "checkout_suspended": True,
+                    "checkout_return_stage": current_stage,
+                    "checkout_suspend_mode": (
+                        "cart" if recovery_screen is CatalogScreen.CART else "catalog"
+                    ),
+                    "checkout_navigation_id": secrets.token_urlsafe(9),
+                    "summary_session_id": None,
+                    "quote_snapshot": (
+                        None
+                        if current_stage == "awaiting_confirmation"
+                        else values.get("quote_snapshot")
+                    ),
+                }
+                values.update(business)
+            business = dict(business or {})
+            business.update(
+                post_cancel_navigation_id=None,
+                catalog_recovery_screen=None,
+            )
+            values.update(business)
             retired = list(state.retired_tokens)
             if state.active_token:
                 retired.append(state.active_token)
@@ -448,7 +515,7 @@ async def run_catalog_update(
                 retired.append(state.pending_render.token)
             state = state.model_copy(
                 update={
-                    "requested_screen": CatalogScreen.HOME,
+                    "requested_screen": recovery_screen,
                     "pending_render": None,
                     "active_token": None,
                     "active_actions": [],
@@ -475,7 +542,10 @@ async def run_catalog_update(
                     checkpoint_load=checkpoint_load,
                 )
                 return "stale"
-            if action.kind is CatalogActionKind.QUANTITY_NOOP:
+            if action.kind in {
+                CatalogActionKind.DISH_NOOP,
+                CatalogActionKind.QUANTITY_NOOP,
+            }:
                 _timing(
                     "catalog_quantity_noop",
                     started,
@@ -483,15 +553,47 @@ async def run_catalog_update(
                     checkpoint_load=checkpoint_load,
                 )
                 return "noop"
-            if action.kind is CatalogActionKind.CHECKOUT:
-                if checkout_delivery is None or not _cart_items(values):
+            if action.kind is CatalogActionKind.CANCEL_CHECKOUT:
+                if (
+                    checkout_delivery is None
+                    or values.get("checkout_suspended") is not True
+                ):
                     return "unavailable"
                 invalidated = _invalidate_catalog_authority(state)
-                checkout = await service.start_catalog_checkout_unlocked(
+                cancelled = await service.start_catalog_order_action_unlocked(
                     conversation_id,
                     update_id,
                     invalidated.to_checkpoint(),
+                    action="cancel_checkout",
+                    draft_revision=int(values.get("draft_revision", 0)),
+                    confirmation_id=values.get("checkout_navigation_id"),
                 )
+                if cancelled.replayed:
+                    return "replay"
+                await checkout_delivery(cancelled.response)
+                return "cancel_checkout"
+            if action.kind is CatalogActionKind.CHECKOUT:
+                suspended = values.get("checkout_suspended") is True
+                if checkout_delivery is None or (
+                    not _cart_items(values) and not suspended
+                ):
+                    return "unavailable"
+                invalidated = _invalidate_catalog_authority(state)
+                if suspended:
+                    checkout = await service.start_catalog_order_action_unlocked(
+                        conversation_id,
+                        update_id,
+                        invalidated.to_checkpoint(),
+                        action="resume_checkout",
+                        draft_revision=int(values.get("draft_revision", 0)),
+                        confirmation_id=values.get("checkout_navigation_id"),
+                    )
+                else:
+                    checkout = await service.start_catalog_checkout_unlocked(
+                        conversation_id,
+                        update_id,
+                        invalidated.to_checkpoint(),
+                    )
                 if checkout.replayed:
                     _timing(
                         "catalog_checkout_replay",
@@ -510,6 +612,21 @@ async def run_catalog_update(
                     telegram_delivery=perf_counter() - delivery_started,
                 )
                 return "checkout"
+            if action.kind is CatalogActionKind.CLEAR_CART:
+                if checkout_delivery is None or not _cart_items(values):
+                    return "unavailable"
+                invalidated = _invalidate_catalog_authority(state)
+                clear_result = await service.start_catalog_order_action_unlocked(
+                    conversation_id,
+                    update_id,
+                    invalidated.to_checkpoint(),
+                    action="clear",
+                    draft_revision=int(values.get("draft_revision", 0)),
+                )
+                if clear_result.replayed:
+                    return "replay"
+                await checkout_delivery(clear_result.response)
+                return "clear_cart"
             if action.kind in _MUTATION_ACTIONS:
                 try:
                     async with _timed_menu_session(menu_factory, reads) as menu:
@@ -569,7 +686,7 @@ async def run_catalog_update(
             conversation_id,
             update_id,
             prepared.to_checkpoint(),
-            business=business if not recovery else None,
+            business=business,
         )
         checkpoint_save = perf_counter() - checkpoint_save_started
         if committed.replayed:

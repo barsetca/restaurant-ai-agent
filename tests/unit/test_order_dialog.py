@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, time
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -9,6 +9,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agent.graph import build_agent_graph
 from app.agent.service import AgentService
+from app.bot.catalog_runtime import _mutate_cart
+from app.catalog_ui.models import CatalogAction, CatalogActionKind
 from app.menu.contracts import (
     CartLine,
     CartQuote,
@@ -36,6 +38,7 @@ from app.orders.dialog import (
     _validate_name,
     _validate_phone,
 )
+from app.orders.delivery_slots import DeliverySettings
 from app.orders.intent import deterministic_intent, safe_extract
 from app.orders.settings import OrderSettingsError
 
@@ -101,13 +104,25 @@ class FakeMenu:
 
 
 class FakeSettings:
-    def __init__(self, fee: int = 350) -> None:
+    def __init__(
+        self, fee: int = 350, delivery: DeliverySettings | None = None
+    ) -> None:
         self.fee = fee
+        self.delivery = delivery or DeliverySettings(
+            timezone=ZoneInfo("Europe/Madrid"),
+            schedule=tuple(((time(12), time(22)),) for _ in range(7)),
+            slot_step_minutes=30,
+            min_lead_minutes=60,
+            booking_horizon_days=7,
+        )
 
     async def get_delivery_fee_minor(self):
         if self.fee < 0:
             raise OrderSettingsError
         return self.fee
+
+    async def get_delivery_settings(self):
+        return self.delivery
 
 
 def dialog(menu: FakeMenu, settings: FakeSettings | None = None) -> OrderDialog:
@@ -125,6 +140,368 @@ def dialog(menu: FakeMenu, settings: FakeSettings | None = None) -> OrderDialog:
 
 def apply(state, changes):
     return {**state, **changes}
+
+
+async def checkout_through_phone(order: OrderDialog, current: DishDetail) -> dict:
+    state = {
+        "order_stage": "idle",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": {},
+        "draft_revision": 1,
+        "action_proposal": {"action": "checkout"},
+    }
+    state = apply(state, await order.handle(state))
+    state.update(user_message="Иван Тестов", action_proposal=None)
+    state = apply(state, await order.handle(state))
+    state.update(user_message="+34600000001", action_proposal=None)
+    return apply(state, await order.handle(state))
+
+
+@pytest.mark.asyncio
+async def test_checkout_faq_interleaving_requires_explicit_resume() -> None:
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    state = await checkout_through_phone(order, current)
+    revision = state["draft_revision"]
+    checkout_session = state["checkout_session_id"]
+
+    suspended = await order.handle(
+        {
+            **state,
+            "callback_action": "enter_faq",
+            "callback_revision": revision,
+            "callback_confirmation_id": checkout_session,
+            "action_proposal": {"action": "enter_faq"},
+        }
+    )
+    state = apply(state, suspended)
+    assert state["checkout_suspended"] is True
+    assert state["checkout_return_stage"] == "collecting_address"
+    assert state["draft_revision"] == revision
+    assert state["contacts"]["customer_name"] == "Иван Тестов"
+    assert state["contacts"]["phone"] == "+34600000001"
+
+    for question in ("Во сколько вы работаете?", "Есть ли доставка?"):
+        route, proposal = await order.classify({**state, "user_message": question})
+        assert (route, proposal) == ("faq", None)
+
+    resumed = await order.handle(
+        {
+            **state,
+            "callback_action": "resume_checkout",
+            "callback_revision": revision,
+            "callback_confirmation_id": state["checkout_navigation_id"],
+            "action_proposal": {"action": "resume_checkout"},
+        }
+    )
+    assert resumed["order_stage"] == "collecting_address"
+    assert resumed["checkout_suspended"] is False
+    assert "draft_revision" not in resumed
+
+
+@pytest.mark.asyncio
+async def test_empty_cart_resume_preserves_suspended_checkout_until_cart_refilled() -> (
+    None
+):
+    current = dish("Рататуй")
+    menu = FakeMenu([current])
+    order = dialog(menu)
+    state = await checkout_through_phone(order, current)
+    initial_revision = state["draft_revision"]
+    checkout_session = state["checkout_session_id"]
+
+    state = apply(
+        state,
+        await order.handle(
+            {
+                **state,
+                "callback_action": "suspend_menu",
+                "callback_revision": initial_revision,
+                "callback_confirmation_id": checkout_session,
+                "action_proposal": {"action": "suspend_menu"},
+            }
+        ),
+    )
+    navigation_id = state["checkout_navigation_id"]
+    assert state["draft_revision"] == initial_revision
+    assert state["checkout_return_stage"] == "collecting_address"
+
+    state["quote_snapshot"] = {"fingerprint": "must-not-survive-cart-change"}
+    state, removed, _ = await _mutate_cart(
+        menu,
+        state,
+        CatalogAction(kind=CatalogActionKind.REMOVE, target=str(current.dish_id)),
+    )
+    assert state["cart"] == []
+    assert removed["draft_revision"] == initial_revision + 1
+    assert state["quote_snapshot"] is None
+    assert state["contacts"]["customer_name"] == "Иван Тестов"
+    assert state["contacts"]["phone"] == "+34600000001"
+
+    empty_resume = await order.handle(
+        {
+            **state,
+            "callback_action": "resume_checkout",
+            # The button predates the cart mutation. The independent current
+            # navigation session, not its old business revision, owns resume.
+            "callback_revision": initial_revision,
+            "callback_confirmation_id": navigation_id,
+            "action_proposal": {"action": "resume_checkout"},
+        }
+    )
+    assert empty_resume["error_code"] == "empty_cart"
+    assert "summary_session_id" not in empty_resume
+    assert "checkout_suspended" not in empty_resume
+    assert "checkout_navigation_id" not in empty_resume
+    state = apply(state, empty_resume)
+    assert state["checkout_suspended"] is True
+    assert state["checkout_navigation_id"] == navigation_id
+    assert state["checkout_return_stage"] == "collecting_address"
+    assert state["order_stage"] == "collecting_address"
+    assert state["draft_revision"] == initial_revision + 1
+
+    state, added, _ = await _mutate_cart(
+        menu,
+        state,
+        CatalogAction(kind=CatalogActionKind.INCREMENT, target=str(current.dish_id)),
+    )
+    assert added["draft_revision"] == initial_revision + 2
+    assert state["quote_snapshot"] is None
+    assert state["checkout_navigation_id"] == navigation_id
+
+    resumed = await order.handle(
+        {
+            **state,
+            "callback_action": "resume_checkout",
+            "callback_revision": initial_revision,
+            "callback_confirmation_id": navigation_id,
+            "action_proposal": {"action": "resume_checkout"},
+        }
+    )
+    assert resumed["order_stage"] == "collecting_address"
+    assert resumed["checkout_suspended"] is False
+    assert resumed["checkout_navigation_id"] is None
+    assert "адрес" in resumed["response"].casefold()
+    assert "draft_revision" not in resumed
+    state = apply(state, resumed)
+    assert state["contacts"]["customer_name"] == "Иван Тестов"
+    assert state["contacts"]["phone"] == "+34600000001"
+    assert state["draft_revision"] == initial_revision + 2
+
+    stale = await order.handle(
+        {
+            **state,
+            "callback_action": "resume_checkout",
+            "callback_revision": initial_revision,
+            "callback_confirmation_id": navigation_id,
+            "action_proposal": {"action": "resume_checkout"},
+        }
+    )
+    assert stale["error_code"] == "stale_callback"
+    assert "order_stage" not in stale
+
+
+@pytest.mark.asyncio
+async def test_edit_contact_suspension_resumes_exact_edit_stage() -> None:
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    state = await checkout_through_phone(order, current)
+    state["order_stage"] = "collecting_edit_phone"
+    session = state["checkout_session_id"]
+    state = apply(
+        state,
+        await order.handle(
+            {
+                **state,
+                "callback_action": "enter_faq",
+                "callback_revision": state["draft_revision"],
+                "callback_confirmation_id": session,
+                "action_proposal": {"action": "enter_faq"},
+            }
+        ),
+    )
+    resumed = await order.handle(
+        {
+            **state,
+            "callback_action": "resume_checkout",
+            "callback_revision": state["draft_revision"],
+            "callback_confirmation_id": state["checkout_navigation_id"],
+            "action_proposal": {"action": "resume_checkout"},
+        }
+    )
+    assert resumed["order_stage"] == "collecting_edit_phone"
+    assert "новый номер" in resumed["response"]
+
+
+@pytest.mark.asyncio
+async def test_summary_sessions_are_independent_without_draft_change() -> None:
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    contacts = ContactData(
+        customer_name="Иван Тестов",
+        phone="+34600000001",
+        address="Calle Sintética 10",
+        requested_at=None,
+    )
+    state = {
+        "order_stage": "collecting_time",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": contacts.model_dump(mode="json"),
+        "draft_revision": 4,
+    }
+    state = apply(state, await order._prepare_quote(state, contacts))
+    first_session = state["summary_session_id"]
+    state = apply(
+        state,
+        await order.handle(
+            {
+                **state,
+                "callback_action": "enter_faq",
+                "callback_revision": 4,
+                "callback_confirmation_id": first_session,
+                "action_proposal": {"action": "enter_faq"},
+            }
+        ),
+    )
+    state = apply(
+        state,
+        await order.handle(
+            {
+                **state,
+                "callback_action": "resume_checkout",
+                "callback_revision": 4,
+                "callback_confirmation_id": state["checkout_navigation_id"],
+                "action_proposal": {"action": "resume_checkout"},
+            }
+        ),
+    )
+    second_session = state["summary_session_id"]
+    assert second_session != first_session
+    assert state["draft_revision"] == 4
+
+    for action in ("confirm", "edit", "cancel"):
+        stale = await order.handle(
+            {
+                **state,
+                "callback_action": action,
+                "callback_revision": 4,
+                "callback_confirmation_id": first_session,
+                "action_proposal": {"action": action},
+            }
+        )
+        assert stale["error_code"] == "stale_callback"
+        assert "confirmed_order" not in stale
+        assert "order_stage" not in stale
+
+
+@pytest.mark.asyncio
+async def test_cancel_checkout_while_suspended_preserves_cart() -> None:
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    state = await checkout_through_phone(order, current)
+    session = state["checkout_session_id"]
+    state = apply(
+        state,
+        await order.handle(
+            {
+                **state,
+                "callback_action": "enter_faq",
+                "callback_revision": state["draft_revision"],
+                "callback_confirmation_id": session,
+                "action_proposal": {"action": "enter_faq"},
+            }
+        ),
+    )
+    prompted = await order.handle(
+        {
+            **state,
+            "callback_action": "cancel_checkout",
+            "callback_revision": state["draft_revision"],
+            "callback_confirmation_id": state["checkout_navigation_id"],
+            "action_proposal": {"action": "cancel_checkout"},
+        }
+    )
+    state = apply(state, prompted)
+    cancelled = await order.handle(
+        {
+            **state,
+            "callback_action": "confirm_cancel_checkout",
+            "callback_revision": state["draft_revision"],
+            "callback_confirmation_id": state["pending_destructive_action"][
+                "confirmation_id"
+            ],
+            "action_proposal": {"action": "confirm_cancel_checkout"},
+        }
+    )
+    assert prompted["order_stage"] == "awaiting_checkout_cancel_confirmation"
+    assert cancelled["contacts"] == {}
+    assert cancelled["checkout_suspended"] is False
+    assert cancelled["order_stage"] == "idle"
+    assert "cart" not in cancelled
+
+
+@pytest.mark.asyncio
+async def test_faq_suspension_survives_restart_without_exposing_contacts() -> None:
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+
+    class CapturingFaq:
+        def __init__(self) -> None:
+            self.questions: list[str] = []
+
+        async def answer(self, question: str) -> str:
+            self.questions.append(question)
+            return "Синтетический FAQ-ответ."
+
+    faq = CapturingFaq()
+    saver = InMemorySaver()
+    config = {"configurable": {"thread_id": "a4-faq-restart"}}
+    graph = build_agent_graph(faq, checkpointer=saver, order_dialog=order)
+    await graph.aupdate_state(
+        config,
+        {
+            "order_stage": "collecting_address",
+            "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+            "contacts": {
+                "customer_name": "Иван Тестов",
+                "phone": "+34600000001",
+            },
+            "draft_revision": 2,
+            "checkout_session_id": "checkout0001",
+            "checkout_suspended": True,
+            "checkout_return_stage": "collecting_address",
+            "checkout_suspend_mode": "faq",
+            "checkout_navigation_id": "navigate0001",
+        },
+    )
+    restored = AgentService(
+        build_agent_graph(faq, checkpointer=saver, order_dialog=order),
+        persistence_required=True,
+    )
+    first = await restored.handle_message_result(
+        "Во сколько вы работаете?", "a4-faq-restart", update_id=10
+    )
+    second = await restored.handle_message_result(
+        "Есть ли доставка?", "a4-faq-restart", update_id=11
+    )
+    assert first.checkout_suspended is True
+    assert second.checkout_navigation_id == "navigate0001"
+    assert faq.questions == ["Во сколько вы работаете?", "Есть ли доставка?"]
+    assert all(
+        "Иван" not in question and "+346" not in question for question in faq.questions
+    )
+
+    resumed = await restored.handle_message_result(
+        "Вернуться к оформлению",
+        "a4-faq-restart",
+        update_id=12,
+        callback_action="resume_checkout",
+        callback_revision=2,
+        callback_confirmation_id="navigate0001",
+    )
+    assert resumed.order_stage == "collecting_address"
+    snapshot = await graph.aget_state(config)
+    assert snapshot.values["contacts"]["phone"] == "+34600000001"
 
 
 @pytest.mark.parametrize(
@@ -610,12 +987,20 @@ async def test_delivery_flow_quote_confirm_and_confirm_is_idempotent() -> None:
         ("Иван Тестов", "collecting_phone"),
         ("+34 600 000 001", "collecting_address"),
         ("Calle Sintética 10", "collecting_time"),
-        ("как можно скорее", "awaiting_confirmation"),
+        ("как можно скорее", "awaiting_time_confirmation"),
     ):
         if message is not None:
             state["user_message"] = message
         state = apply(state, await order.handle(state))
         assert state["order_stage"] == expected_stage
+    assert state["contacts"]["requested_at"] == "2026-11-18T13:00:00+01:00"
+    state.update(
+        callback_action="confirm_time",
+        callback_revision=state["draft_revision"],
+        callback_confirmation_id=state["checkout_session_id"],
+        action_proposal={"action": "confirm_time"},
+    )
+    state = apply(state, await order.handle(state))
     assert state["quote_snapshot"]["subtotal_minor"] == 2700
     assert state["quote_snapshot"]["delivery_fee_minor"] == 350
     assert state["quote_snapshot"]["total_minor"] == 3050
@@ -623,6 +1008,8 @@ async def test_delivery_flow_quote_confirm_and_confirm_is_idempotent() -> None:
 
     state["user_message"] = "Подтверждаю"
     state["action_proposal"] = {"action": "confirm"}
+    state["callback_action"] = None
+    state["callback_confirmation_id"] = None
     state = apply(state, await order.handle(state))
     confirmed_order = deepcopy(state["confirmed_order"])
     assert state["response"] == CONFIRMED_MESSAGE
@@ -722,32 +1109,44 @@ async def test_cancel_checkout_preserves_cart_and_clears_checkout_data(
     current = dish("Рататуй")
     order = dialog(FakeMenu([current]))
     cart = [{"dish_id": str(current.dish_id), "quantity": 2}]
+    base = {
+        "order_stage": stage,
+        "cart": deepcopy(cart),
+        "contacts": {
+            "customer_name": "José María",
+            "phone": "+34600000001",
+            "address": "Calle Sintética 10",
+            "requested_at": None,
+        },
+        "quote_snapshot": {"synthetic": True},
+        "draft_revision": 4,
+        "checkout_session_id": "session00001",
+        "pending_clarification": {
+            "reason": "order_intent",
+            "choices": [
+                {"action": "view_cart", "label": "Показать корзину"},
+                {"action": "checkout", "label": "Перейти к оформлению"},
+            ],
+            "return_stage": stage,
+            "clarification_id": "clarify00001",
+        },
+        "callback_action": "cancel_checkout",
+        "callback_revision": 4,
+        "callback_confirmation_id": "session00001",
+        "action_proposal": {"action": "cancel_checkout"},
+    }
+    prompted = await order.handle(base)
+    assert prompted["order_stage"] == "awaiting_checkout_cancel_confirmation"
+    pending = apply(base, prompted)
     result = await order.handle(
         {
-            "order_stage": stage,
-            "cart": deepcopy(cart),
-            "contacts": {
-                "customer_name": "José María",
-                "phone": "+34600000001",
-                "address": "Calle Sintética 10",
-                "requested_at": None,
-            },
-            "quote_snapshot": {"synthetic": True},
-            "draft_revision": 4,
-            "checkout_session_id": "session00001",
-            "pending_clarification": {
-                "reason": "order_intent",
-                "choices": [
-                    {"action": "view_cart", "label": "Показать корзину"},
-                    {"action": "checkout", "label": "Перейти к оформлению"},
-                ],
-                "return_stage": stage,
-                "clarification_id": "clarify00001",
-            },
-            "callback_action": "cancel_checkout",
+            **pending,
+            "callback_action": "confirm_cancel_checkout",
             "callback_revision": 4,
-            "callback_confirmation_id": "session00001",
-            "action_proposal": {"action": "cancel_checkout"},
+            "callback_confirmation_id": prompted["pending_destructive_action"][
+                "confirmation_id"
+            ],
+            "action_proposal": {"action": "confirm_cancel_checkout"},
         }
     )
     assert result["response"] == "Оформление отменено. Корзина сохранена."
@@ -756,6 +1155,7 @@ async def test_cancel_checkout_preserves_cart_and_clears_checkout_data(
     assert result["quote_snapshot"] is None
     assert result["pending_clarification"] is None
     assert result["checkout_session_id"] is None
+    assert len(result["post_cancel_navigation_id"]) == 12
     assert result["draft_revision"] == 5
     assert "cart" not in result
     assert cart == [{"dish_id": str(current.dish_id), "quantity": 2}]
@@ -847,9 +1247,509 @@ async def test_checkout_session_survives_checkpoint_restart_for_current_callback
         callback_revision=3,
         callback_confirmation_id="session00001",
     )
-    assert result.order_stage == "awaiting_confirmation"
+    assert result.order_stage == "awaiting_time_confirmation"
     assert result.error_code is None
-    assert result.checkout_session_id is None
+    assert result.checkout_session_id is not None
+    checkpoint = await restarted_graph.aget_state(config)
+    assert checkpoint.values["contacts"]["requested_at"] == (
+        "2026-11-18T13:00:00+01:00"
+    )
+    second_restart = build_agent_graph(
+        None, checkpointer=saver, order_dialog=dialog(FakeMenu([current]))
+    )
+    confirmed_time = await AgentService(
+        second_restart, persistence_required=True
+    ).handle_message_result(
+        "Подтвердить время",
+        "checkout-session-restart",
+        update_id=2,
+        callback_action="confirm_time",
+        callback_revision=result.draft_revision,
+        callback_confirmation_id=result.checkout_session_id,
+    )
+    assert confirmed_time.order_stage == "awaiting_confirmation"
+    assert confirmed_time.summary_session_id is not None
+
+
+@pytest.mark.asyncio
+async def test_asap_revalidates_schedule_and_rejects_replayed_confirmation() -> None:
+    current = dish("Рататуй")
+    mutable_settings = FakeSettings()
+    order = dialog(FakeMenu([current]), mutable_settings)
+    state = {
+        "order_stage": "collecting_time",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": {
+            "customer_name": "Иван Тестов",
+            "phone": "+34600000001",
+            "address": "Calle Sintética 10",
+        },
+        "draft_revision": 3,
+        "checkout_session_id": "session00001",
+        "callback_action": "time_asap",
+        "callback_revision": 3,
+        "callback_confirmation_id": "session00001",
+        "action_proposal": {"action": "time_asap"},
+    }
+    state = apply(state, await order.handle(state))
+    old_authority = state["checkout_session_id"]
+    assert state["contacts"]["requested_at"] == "2026-11-18T13:00:00+01:00"
+
+    changed_schedule = list(mutable_settings.delivery.schedule)
+    changed_schedule[2] = ((time(14), time(22)),)
+    mutable_settings.delivery = DeliverySettings(
+        ZoneInfo("Europe/Madrid"), tuple(changed_schedule), 30, 60, 7
+    )
+    state.update(
+        callback_action="confirm_time",
+        callback_revision=state["draft_revision"],
+        callback_confirmation_id=old_authority,
+        action_proposal={"action": "confirm_time"},
+    )
+    replacement = await order.handle(state)
+    assert replacement["order_stage"] == "awaiting_time_confirmation"
+    assert replacement["contacts"]["requested_at"] == ("2026-11-18T14:00:00+01:00")
+    assert "больше недоступно" in replacement["response"]
+    assert replacement["quote_snapshot"] is None
+
+    replay = await order.handle(state)
+    assert replay["error_code"] is None
+    replacement_state = apply(state, replacement)
+    stale = await order.handle(
+        {
+            **replacement_state,
+            "callback_action": "confirm_time",
+            "callback_revision": state["draft_revision"],
+            "callback_confirmation_id": old_authority,
+            "action_proposal": {"action": "confirm_time"},
+        }
+    )
+    assert stale["error_code"] == "stale_callback"
+
+
+@pytest.mark.asyncio
+async def test_asap_without_slots_blocks_summary_and_legacy_none_requests_time() -> (
+    None
+):
+    current = dish("Рататуй")
+    no_slots = DeliverySettings(
+        ZoneInfo("Europe/Madrid"), tuple(() for _ in range(7)), 30, 60, 7
+    )
+    order = dialog(FakeMenu([current]), FakeSettings(delivery=no_slots))
+    base = {
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": {
+            "customer_name": "Иван Тестов",
+            "phone": "+34600000001",
+            "address": "Calle Sintética 10",
+            "requested_at": None,
+        },
+        "draft_revision": 2,
+    }
+    unavailable = await order.handle(
+        {
+            **base,
+            "order_stage": "collecting_time",
+            "checkout_session_id": "session00001",
+            "callback_action": "time_asap",
+            "callback_revision": 2,
+            "callback_confirmation_id": "session00001",
+            "action_proposal": {"action": "time_asap"},
+        }
+    )
+    assert unavailable["error_code"] == "delivery_slot_unavailable"
+    assert unavailable["response"] == (
+        "К сожалению, на ближайшие дни свободного времени доставки нет."
+    )
+    assert "quote_snapshot" not in unavailable
+
+    replacement = order._replacement_time_changes(
+        {**base, "order_stage": "awaiting_time_confirmation"}, no_slots
+    )
+    assert replacement["response"] == (
+        "Ранее выбранное время доставки больше недоступно. "
+        "К сожалению, на ближайшие дни свободного времени доставки нет."
+    )
+    assert replacement["summary_session_id"] is None
+
+    legacy = await order.handle(
+        {**base, "order_stage": "idle", "action_proposal": {"action": "checkout"}}
+    )
+    assert legacy["order_stage"] == "collecting_time"
+    assert "quote_snapshot" not in legacy
+
+
+@pytest.mark.asyncio
+async def test_button_date_and_slot_picker_builds_summary_only_after_confirmation() -> (
+    None
+):
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    state = {
+        "order_stage": "collecting_time",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": {
+            "customer_name": "Иван Тестов",
+            "phone": "+34600000001",
+            "address": "Calle Sintética 10",
+        },
+        "draft_revision": 4,
+        "checkout_session_id": "session00001",
+        "callback_action": "time_manual",
+        "callback_revision": 4,
+        "callback_confirmation_id": "session00001",
+        "action_proposal": {"action": "time_manual"},
+    }
+    state = apply(state, await order.handle(state))
+    assert state["order_stage"] == "awaiting_date_selection"
+    assert state["draft_revision"] == 4
+    assert len(state["delivery_picker"]["dates"]) == 8
+    picker_session = state["checkout_session_id"]
+
+    state.update(
+        callback_action="time_dates_next",
+        callback_revision=4,
+        callback_confirmation_id=picker_session,
+        action_proposal={"action": "time_dates_next"},
+    )
+    state = apply(state, await order.handle(state))
+    assert state["response"] == "Выберите дату доставки"
+    assert state["delivery_picker"]["date_page"] == 5
+    state.update(
+        callback_action="time_dates_previous",
+        callback_revision=4,
+        callback_confirmation_id=picker_session,
+        action_proposal={"action": "time_dates_previous"},
+    )
+    state = apply(state, await order.handle(state))
+    assert state["response"] == "Выберите дату доставки"
+    assert state["delivery_picker"]["date_page"] == 0
+
+    state.update(
+        callback_action="time_date_0",
+        callback_revision=4,
+        callback_confirmation_id=picker_session,
+        action_proposal={"action": "select_time_date"},
+    )
+    state = apply(state, await order.handle(state))
+    assert state["order_stage"] == "awaiting_slot_selection"
+    assert state["delivery_picker"]["slots"][0] == "2026-11-18T13:00:00+01:00"
+
+    state.update(
+        callback_action="time_slot_1",
+        callback_revision=4,
+        callback_confirmation_id=picker_session,
+        action_proposal={"action": "select_time_slot"},
+    )
+    state = apply(state, await order.handle(state))
+    assert state["order_stage"] == "awaiting_time_confirmation"
+    assert state["contacts"]["requested_at"] == "2026-11-18T13:30:00+01:00"
+    assert "18.11.2026, 13:30" in state["response"]
+    assert state["response"] == (
+        "Вы выбрали доставку: 18.11.2026, 13:30.\n\n"
+        "Пожалуйста, подтвердите или измените."
+    )
+    assert state["quote_snapshot"] is None
+    assert state["draft_revision"] == 5
+
+    state.update(
+        callback_action="confirm_time",
+        callback_revision=5,
+        callback_confirmation_id=state["checkout_session_id"],
+        action_proposal={"action": "confirm_time"},
+    )
+    completed = await order.handle(state)
+    assert completed["order_stage"] == "awaiting_confirmation"
+    assert completed["quote_snapshot"]["draft_revision"] == 5
+    assert completed["summary_session_id"]
+
+
+@pytest.mark.asyncio
+async def test_stale_picker_slot_requires_explicit_nearest_replacement_confirmation() -> (
+    None
+):
+    current = dish("Рататуй")
+    mutable_settings = FakeSettings()
+    order = dialog(FakeMenu([current]), mutable_settings)
+    state = {
+        "order_stage": "collecting_time",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": {
+            "customer_name": "Иван Тестов",
+            "phone": "+34600000001",
+            "address": "Calle Sintética 10",
+        },
+        "draft_revision": 4,
+        "checkout_session_id": "session00001",
+        "callback_action": "time_manual",
+        "callback_revision": 4,
+        "callback_confirmation_id": "session00001",
+        "action_proposal": {"action": "time_manual"},
+    }
+    state = apply(state, await order.handle(state))
+    picker_session = state["checkout_session_id"]
+    state.update(
+        callback_action="time_date_0",
+        callback_revision=4,
+        callback_confirmation_id=picker_session,
+        action_proposal={"action": "select_time_date"},
+    )
+    state = apply(state, await order.handle(state))
+    assert state["delivery_picker"]["slots"][0].endswith("13:00:00+01:00")
+
+    changed_schedule = list(mutable_settings.delivery.schedule)
+    changed_schedule[2] = ((time(15), time(22)),)
+    mutable_settings.delivery = DeliverySettings(
+        ZoneInfo("Europe/Madrid"), tuple(changed_schedule), 30, 60, 7
+    )
+    state.update(
+        callback_action="time_slot_0",
+        callback_revision=4,
+        callback_confirmation_id=picker_session,
+        action_proposal={"action": "select_time_slot"},
+    )
+    replacement = await order.handle(state)
+    assert replacement["order_stage"] == "awaiting_time_confirmation"
+    assert replacement["contacts"]["requested_at"].endswith("15:00:00+01:00")
+    assert "больше недоступно" in replacement["response"]
+    assert replacement["quote_snapshot"] is None
+
+
+@pytest.mark.asyncio
+async def test_edit_time_uses_same_picker_and_creates_new_summary_session() -> None:
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    old_summary = "oldsummary01"
+    contacts = {
+        "customer_name": "Иван Тестов",
+        "phone": "+34600000001",
+        "address": "Calle Sintética 10",
+        "requested_at": "2026-11-19T19:30:00+01:00",
+    }
+    state = {
+        "order_stage": "awaiting_edit_choice",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": contacts,
+        "draft_revision": 4,
+        "summary_session_id": old_summary,
+        "callback_action": "edit_time",
+        "callback_revision": 4,
+        "action_proposal": {"action": "edit_time"},
+    }
+    state = apply(state, await order.handle(state))
+    assert state["order_stage"] == "awaiting_edit_date_selection"
+    session = state["checkout_session_id"]
+    state.update(
+        callback_action="time_date_0",
+        callback_revision=4,
+        callback_confirmation_id=session,
+        action_proposal={"action": "select_time_date"},
+    )
+    state = apply(state, await order.handle(state))
+    state.update(
+        callback_action="time_slot_1",
+        callback_revision=4,
+        callback_confirmation_id=session,
+        action_proposal={"action": "select_time_slot"},
+    )
+    state = apply(state, await order.handle(state))
+    assert state["contacts"]["customer_name"] == contacts["customer_name"]
+    assert state["contacts"]["phone"] == contacts["phone"]
+    assert state["contacts"]["address"] == contacts["address"]
+    state.update(
+        callback_action="confirm_time",
+        callback_revision=state["draft_revision"],
+        callback_confirmation_id=state["checkout_session_id"],
+        action_proposal={"action": "confirm_time"},
+    )
+    state = apply(state, await order.handle(state))
+    assert state["order_stage"] == "awaiting_confirmation"
+    assert state["summary_session_id"] != old_summary
+    stale = await order.handle(
+        {
+            **state,
+            "callback_action": "confirm",
+            "callback_revision": state["draft_revision"],
+            "callback_confirmation_id": old_summary,
+            "action_proposal": {"action": "confirm"},
+        }
+    )
+    assert stale["error_code"] == "stale_callback"
+
+
+@pytest.mark.asyncio
+async def test_start_recovery_restores_picker_stage_without_summary_authority() -> None:
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    base = {
+        "order_stage": "collecting_time",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": {
+            "customer_name": "Иван Тестов",
+            "phone": "+34600000001",
+            "address": "Calle Sintética 10",
+        },
+        "draft_revision": 4,
+        "checkout_session_id": "session00001",
+        "callback_action": "time_manual",
+        "callback_revision": 4,
+        "callback_confirmation_id": "session00001",
+        "action_proposal": {"action": "time_manual"},
+    }
+    picker = apply(base, await order.handle(base))
+    recovery = await order.handle(
+        {**picker, "callback_action": None, "action_proposal": {"action": "start"}}
+    )
+    state = apply(picker, recovery)
+    assert state["checkout_suspended"] is True
+    assert state["checkout_return_stage"] == "awaiting_date_selection"
+    assert state["summary_session_id"] is None
+    resumed = await order.handle(
+        {
+            **state,
+            "callback_action": "resume_checkout",
+            "callback_revision": 4,
+            "callback_confirmation_id": state["checkout_navigation_id"],
+            "action_proposal": {"action": "resume_checkout"},
+        }
+    )
+    assert resumed["order_stage"] == "awaiting_date_selection"
+    assert resumed["delivery_picker"]["dates"] == picker["delivery_picker"]["dates"]
+    assert resumed["checkout_session_id"] != picker["checkout_session_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "contacts", "expected_stage"),
+    [
+        (
+            "collecting_address",
+            {"customer_name": "Иван Тестов", "phone": "+34600000001"},
+            "collecting_address",
+        ),
+        (
+            "awaiting_time_confirmation",
+            {
+                "customer_name": "Иван Тестов",
+                "phone": "+34600000001",
+                "address": "Calle Sintética 10",
+                "requested_at": "2026-11-18T13:30:00+01:00",
+            },
+            "awaiting_time_confirmation",
+        ),
+        (
+            "awaiting_confirmation",
+            {
+                "customer_name": "Иван Тестов",
+                "phone": "+34600000001",
+                "address": "Calle Sintética 10",
+                "requested_at": "2026-11-18T13:30:00+01:00",
+            },
+            "awaiting_confirmation",
+        ),
+    ],
+)
+async def test_start_recovery_resumes_each_checkout_phase(
+    stage: str, contacts: dict[str, str], expected_stage: str
+) -> None:
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    old_summary = "summary00001" if stage == "awaiting_confirmation" else None
+    state = {
+        "order_stage": stage,
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": contacts,
+        "draft_revision": 4,
+        "checkout_session_id": "session00001",
+        "summary_session_id": old_summary,
+        "quote_snapshot": {"obsolete": True} if old_summary else None,
+        "action_proposal": {"action": "start"},
+    }
+    state = apply(state, await order.handle(state))
+    assert state["checkout_suspended"] is True
+    assert state["summary_session_id"] is None
+    assert "незавершённый заказ" in state["response"]
+    assert "черновик" not in state["response"].casefold()
+    navigation_id = state["checkout_navigation_id"]
+    state.update(
+        callback_action="resume_checkout",
+        callback_revision=4,
+        callback_confirmation_id=navigation_id,
+        action_proposal={"action": "resume_checkout"},
+    )
+    resumed = await order.handle(state)
+    assert resumed["order_stage"] == expected_stage
+    if old_summary is not None:
+        assert resumed["summary_session_id"] != old_summary
+        stale = await order.handle(
+            {
+                **apply(state, resumed),
+                "callback_action": "confirm",
+                "callback_revision": 4,
+                "callback_confirmation_id": old_summary,
+                "action_proposal": {"action": "confirm"},
+            }
+        )
+        assert stale["error_code"] == "stale_callback"
+
+
+@pytest.mark.asyncio
+async def test_backend_restart_recovers_in_progress_button_picker() -> None:
+    current = dish("Рататуй")
+    saver = InMemorySaver()
+    config = {"configurable": {"thread_id": "picker-restart"}}
+    first_graph = build_agent_graph(
+        None, checkpointer=saver, order_dialog=dialog(FakeMenu([current]))
+    )
+    await first_graph.aupdate_state(
+        config,
+        {
+            "order_stage": "collecting_time",
+            "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+            "contacts": {
+                "customer_name": "Иван Тестов",
+                "phone": "+34600000001",
+                "address": "Calle Sintética 10",
+            },
+            "draft_revision": 4,
+            "checkout_session_id": "session00001",
+        },
+    )
+    opened = await AgentService(
+        first_graph, persistence_required=True
+    ).handle_message_result(
+        "Выбрать дату и время",
+        "picker-restart",
+        update_id=1,
+        callback_action="time_manual",
+        callback_revision=4,
+        callback_confirmation_id="session00001",
+    )
+    assert opened.order_stage == "awaiting_date_selection"
+
+    restarted_graph = build_agent_graph(
+        None, checkpointer=saver, order_dialog=dialog(FakeMenu([current]))
+    )
+    restarted_service = AgentService(restarted_graph, persistence_required=True)
+    recovery = await restarted_service.handle_message_result(
+        "/start", "picker-restart", update_id=2
+    )
+    assert recovery.checkout_suspended is True
+    assert recovery.summary_session_id is None
+    assert "незавершённый заказ" in recovery.text
+    resumed = await restarted_service.handle_message_result(
+        "Вернуться к оформлению",
+        "picker-restart",
+        update_id=3,
+        callback_action="resume_checkout",
+        callback_revision=recovery.draft_revision,
+        callback_confirmation_id=recovery.checkout_navigation_id,
+    )
+    assert resumed.order_stage == "awaiting_date_selection"
+    assert resumed.delivery_picker is not None
+    assert resumed.delivery_picker["dates"] == opened.delivery_picker["dates"]
+    values = (await restarted_graph.aget_state(config)).values
+    assert values["contacts"]["customer_name"] == "Иван Тестов"
 
 
 @pytest.mark.asyncio
@@ -886,8 +1786,25 @@ async def test_cancel_checkout_callback_replay_does_not_repeat_state_change() ->
     )
     state = await graph.aget_state(config)
     assert replay.text == first.text
-    assert state.values["draft_revision"] == 3
+    assert state.values["draft_revision"] == 2
     assert state.values["cart"] == cart
+    assert state.values["contacts"] == {"customer_name": "José María"}
+    confirmation_id = state.values["pending_destructive_action"]["confirmation_id"]
+    confirm_kwargs = {
+        "update_id": 8,
+        "callback_action": "confirm_cancel_checkout",
+        "callback_revision": 2,
+        "callback_confirmation_id": confirmation_id,
+    }
+    confirmed = await service.handle_message_result(
+        "Да, отменить оформление", "checkout-cancel-replay", **confirm_kwargs
+    )
+    repeated = await service.handle_message_result(
+        "Да, отменить оформление", "checkout-cancel-replay", **confirm_kwargs
+    )
+    state = await graph.aget_state(config)
+    assert repeated.text == confirmed.text
+    assert state.values["draft_revision"] == 3
     assert state.values["contacts"] == {}
     assert state.values["checkout_session_id"] is None
 
@@ -900,7 +1817,7 @@ async def test_price_change_requires_a_new_confirmation() -> None:
         "customer_name": "Иван Тестов",
         "phone": "+34600000001",
         "address": "Calle Sintética 10",
-        "requested_at": None,
+        "requested_at": "2026-11-18T13:30:00+01:00",
     }
     state = {
         "order_stage": "idle",
@@ -933,6 +1850,13 @@ async def test_missing_delivery_setting_blocks_quote_safely() -> None:
         "draft_revision": 0,
         "user_message": "как можно скорее",
     }
+    state = apply(state, await order.handle(state))
+    state.update(
+        callback_action="confirm_time",
+        callback_revision=state["draft_revision"],
+        callback_confirmation_id=state["checkout_session_id"],
+        action_proposal={"action": "confirm_time"},
+    )
     result = await order.handle(state)
     assert result["error_code"] == "order_settings_unavailable"
     assert "временно недоступно" in result["response"]
@@ -983,6 +1907,43 @@ def test_cart_and_requested_time_bounds() -> None:
         _parse_requested_at("19.11.2026 19:30", now)[1] == "2026-11-19T19:30:00+01:00"
     )
     assert _parse_requested_at("31.02.2027 19:30", now) == (False, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("18.11.2026 11:30", "уже прошло"),
+        ("18.11.2026 12:30", "минимального времени"),
+        ("18.11.2026 13:15", "шагом слотов"),
+        ("18.11.2026 23:00", "доставка закрыта"),
+        ("26.11.2026 13:00", "слишком далеко"),
+    ],
+)
+async def test_optional_manual_time_input_reports_specific_rejection_reason(
+    value: str, expected: str
+) -> None:
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    result = await order.handle(
+        {
+            "order_stage": "collecting_time",
+            "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+            "contacts": {
+                "customer_name": "Иван Тестов",
+                "phone": "+34600000001",
+                "address": "Calle Sintética 10",
+            },
+            "draft_revision": 3,
+            "checkout_session_id": "session00001",
+            "user_message": value,
+        }
+    )
+    assert result["error_code"] in {
+        "invalid_requested_at",
+        "delivery_slot_unavailable",
+    }
+    assert expected in result["response"]
 
 
 @pytest.mark.asyncio
@@ -1485,6 +2446,116 @@ async def test_clear_with_active_cart_requires_confirmation_and_can_be_declined(
 
 
 @pytest.mark.asyncio
+async def test_clear_cart_preserves_suspended_checkout_contacts_and_guards_replay() -> (
+    None
+):
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    base = {
+        "order_stage": "collecting_address",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 2}],
+        "contacts": {
+            "customer_name": "Иван Тестов",
+            "phone": "+34600000001",
+        },
+        "quote_snapshot": {"obsolete": True},
+        "draft_revision": 5,
+        "checkout_suspended": True,
+        "checkout_return_stage": "collecting_address",
+        "checkout_suspend_mode": "cart",
+        "checkout_navigation_id": "session00001",
+        "action_proposal": {"action": "clear"},
+    }
+    state = apply(base, await order.handle(base))
+    assert state["order_stage"] == "awaiting_clear_confirmation"
+    confirmation_id = state["pending_destructive_action"]["confirmation_id"]
+    state.update(
+        callback_action="confirm_clear",
+        callback_revision=5,
+        callback_confirmation_id=confirmation_id,
+        action_proposal={"action": "confirm_clear"},
+    )
+    cleared = await order.handle(state)
+    assert cleared["cart"] == []
+    assert cleared["contacts"] == base["contacts"]
+    assert cleared["draft_revision"] == 6
+    merged = apply(state, cleared)
+    assert merged["checkout_suspended"] is True
+    assert merged["checkout_return_stage"] == "collecting_address"
+    replay = await order.handle(
+        {
+            **merged,
+            "callback_action": "confirm_clear",
+            "callback_revision": 5,
+            "callback_confirmation_id": confirmation_id,
+            "action_proposal": {"action": "confirm_clear"},
+        }
+    )
+    assert replay["error_code"] == "stale_callback"
+
+
+@pytest.mark.asyncio
+async def test_summary_cancel_fully_clears_draft_and_post_navigation_is_one_shot() -> (
+    None
+):
+    current = dish("Рататуй")
+    order = dialog(FakeMenu([current]))
+    summary_id = "summary00001"
+    base = {
+        "order_stage": "awaiting_confirmation",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": {
+            "customer_name": "Иван Тестов",
+            "phone": "+34600000001",
+            "address": "Calle Sintética 10",
+            "requested_at": "2026-11-18T13:30:00+01:00",
+        },
+        "quote_snapshot": {"synthetic": True},
+        "draft_revision": 4,
+        "summary_session_id": summary_id,
+        "callback_action": "cancel",
+        "callback_revision": 4,
+        "callback_confirmation_id": summary_id,
+        "action_proposal": {"action": "cancel"},
+    }
+    state = apply(base, await order.handle(base))
+    assert state["order_stage"] == "awaiting_cancel_confirmation"
+    assert "блюд" in state["response"] and "контакт" in state["response"]
+    confirmation_id = state["pending_destructive_action"]["confirmation_id"]
+    state.update(
+        callback_action="cancel_yes",
+        callback_revision=4,
+        callback_confirmation_id=confirmation_id,
+        action_proposal={"action": "cancel_yes"},
+    )
+    state = apply(state, await order.handle(state))
+    assert state["cart"] == []
+    assert state["contacts"] == {}
+    assert state["quote_snapshot"] is None
+    assert state["order_stage"] == "idle"
+    navigation_id = state["post_cancel_navigation_id"]
+    state.update(
+        callback_action="post_cancel_menu",
+        callback_revision=state["draft_revision"],
+        callback_confirmation_id=navigation_id,
+        action_proposal={"action": "post_cancel_menu"},
+    )
+    state = apply(state, await order.handle(state))
+    assert state["catalog_recovery_screen"] == "categories"
+    assert state["post_cancel_navigation_id"] is None
+    stale = await order.handle(
+        {
+            **state,
+            "callback_action": "post_cancel_cart",
+            "callback_revision": state["draft_revision"],
+            "callback_confirmation_id": navigation_id,
+            "action_proposal": {"action": "post_cancel_cart"},
+        }
+    )
+    assert stale["error_code"] == "stale_callback"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_action", "confirmation_stage", "decline_action", "confirm_action"),
     [
@@ -1930,7 +3001,7 @@ async def test_confirmation_edit_cancel_and_stale_callback_lifecycle() -> None:
         "customer_name": "Иван Тестов",
         "phone": "+34600000001",
         "address": "Calle Sintética 10",
-        "requested_at": None,
+        "requested_at": "2026-11-18T13:30:00+01:00",
     }
     state = {
         "order_stage": "idle",
@@ -1949,10 +3020,26 @@ async def test_confirmation_edit_cancel_and_stale_callback_lifecycle() -> None:
             "action_proposal": {"action": "edit"},
         }
     )
-    assert stale == {
-        "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
-        "error_code": "stale_callback",
-    }
+    assert stale["response"] == (
+        "Этот итог заказа устарел. Пожалуйста, откройте актуальный итог заказа."
+    )
+    assert stale["error_code"] == "stale_callback"
+    assert len(stale["stale_summary_navigation_id"]) == 12
+
+    recovered = await order.handle(
+        {
+            **state,
+            **stale,
+            "callback_action": "open_summary",
+            "callback_revision": 3,
+            "callback_confirmation_id": stale["stale_summary_navigation_id"],
+            "action_proposal": {"action": "open_summary"},
+        }
+    )
+    assert recovered["order_stage"] == "awaiting_confirmation"
+    assert "draft_revision" not in recovered
+    assert recovered["summary_session_id"] != state["summary_session_id"]
+    assert "Проверьте заказ" in recovered["response"]
 
     state = apply(
         state,
@@ -1961,6 +3048,7 @@ async def test_confirmation_edit_cancel_and_stale_callback_lifecycle() -> None:
                 **state,
                 "callback_action": "edit",
                 "callback_revision": 3,
+                "callback_confirmation_id": state["summary_session_id"],
                 "action_proposal": {"action": "edit"},
             }
         ),
@@ -1980,6 +3068,7 @@ async def test_confirmation_edit_cancel_and_stale_callback_lifecycle() -> None:
         ),
     )
     assert state["order_stage"] == "awaiting_confirmation"
+    summary_session_id = state["summary_session_id"]
 
     state = apply(
         state,
@@ -1988,6 +3077,7 @@ async def test_confirmation_edit_cancel_and_stale_callback_lifecycle() -> None:
                 **state,
                 "callback_action": "cancel",
                 "callback_revision": 3,
+                "callback_confirmation_id": summary_session_id,
                 "action_proposal": {"action": "cancel"},
             }
         ),
@@ -2050,13 +3140,6 @@ async def test_confirmation_edit_cancel_and_stale_callback_lifecycle() -> None:
             "address",
             "Calle Nueva 20",
         ),
-        (
-            "edit_time",
-            "collecting_edit_time",
-            "19.11.2026 19:30",
-            "requested_at",
-            "2026-11-19T19:30:00+01:00",
-        ),
     ],
 )
 async def test_editing_one_contact_field_preserves_others_and_refreshes_summary(
@@ -2092,9 +3175,9 @@ async def test_editing_one_contact_field_preserves_others_and_refreshes_summary(
     for key, old_value in original.items():
         if key != field:
             assert result["contacts"][key] == old_value
-    assert result["order_stage"] == "awaiting_confirmation"
+    assert result["order_stage"] == "collecting_time"
     assert result["draft_revision"] == 6
-    assert result["quote_snapshot"]["draft_revision"] == 6
+    assert result["quote_snapshot"] is None
 
 
 @pytest.mark.asyncio
@@ -2151,7 +3234,7 @@ async def test_edit_cart_keeps_contact_data_and_returns_fresh_summary() -> None:
         "customer_name": "Иван Тестов",
         "phone": "+34600000001",
         "address": "Calle Sintética 10",
-        "requested_at": None,
+        "requested_at": "2026-11-18T13:30:00+01:00",
     }
     state = {
         "order_stage": "awaiting_edit_choice",
@@ -2217,10 +3300,10 @@ async def test_edit_time_asap_callback_invalidates_quote_and_preserves_contacts(
         action_proposal={"action": "time_asap"},
     )
     result = await order.handle(state)
-    assert result["contacts"]["requested_at"] is None
+    assert result["contacts"]["requested_at"] == "2026-11-18T13:00:00+01:00"
     assert result["contacts"]["customer_name"] == contacts["customer_name"]
     assert result["draft_revision"] == 3
-    assert result["order_stage"] == "awaiting_confirmation"
+    assert result["order_stage"] == "awaiting_edit_time_confirmation"
 
 
 @pytest.mark.asyncio

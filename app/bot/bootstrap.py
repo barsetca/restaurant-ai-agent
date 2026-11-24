@@ -116,7 +116,7 @@ def build_telegram_application(
         application.add_handler(
             CallbackQueryHandler(
                 order_callback_handler,
-                pattern=r"^order:[a-z_]+:[0-9]+(?::[A-Za-z0-9_-]{12})?$",
+                pattern=r"^order:[a-z0-9_]+:[0-9]+(?::[A-Za-z0-9_-]{12})?$",
             )
         )
         application.add_handler(

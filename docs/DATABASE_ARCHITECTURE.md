@@ -22,7 +22,7 @@ EUR; integer minor units. Сумма позиций, доставка и общ�
 
 ## Источники и синхронизация
 - Google Sheets `Menu`: id, название, описание, ингредиенты, аллергены, dietary tags, категория, цена, доступность. Реализация sync dietary tags остается M7; валидировать вход, не допускать частичного применения ошибочного набора.
-- Google Sheets `Settings`: ключи, значения, описания. `delivery_fee_minor` — редактируемая настройка, не константа.
+- В M5.2-A4 runtime settings существуют только в PostgreSQL. Google Sheets `Settings` — будущий M7 editing/sync surface и сейчас не читается.
 - Google Sheets `FAQ`: id, category, question, answer, updated_at, active; Qdrant хранит embeddings, `content_hash` и metadata. Таблица `faq_sync` зарезервирована для будущего audit/job metadata и в M2 не используется как второй источник текущего sync state (ADR-009).
 - Не удалять блюда, уже упомянутые в заказах, при удалении строки Sheets; использовать безопасную деактивацию.
 
@@ -62,8 +62,24 @@ MCP repository использует существующий SQLAlchemy model и
 - Persistent cart table не добавляется. Official checkpoint хранит JSON-safe bounded state: stage, current callback action/revision/optional destructive confirmation ID, canonical `{dish_id, quantity}`, candidates/full pending batch, optional pending destructive action/return stage/session ID, validated contacts, quote/revision, immutable current/archive confirmed snapshots и до 32 processed Telegram updates. Destructive callback data содержит bounded action name, integer draft revision и short opaque session ID без PII; остальные callbacks сохраняют action/revision.
 - M5.2-A2.1 добавляет только optional checkpoint values без DB migration: до 10 FIFO typed semantic events, `last_action` и trusted public `last_referenced_dish_name` до 80 символов. Raw user/assistant messages, contacts, IDs, callback/session payload, quote/confirmed bodies и replay responses не копируются в semantic history или LLM context. Старые checkpoints без этих keys читаются с empty defaults.
 - M5.2-A2.2 не меняет PostgreSQL/Alembic schema: составной cart plan и вложенные resolved dish IDs сохраняются в существующем JSON-safe `action_proposal`/`pending_batch`. После полной resolution/validation весь итоговый cart возвращается одним terminal graph update; отдельных writes на каждую операцию нет. Official saver может восстановить terminal pending write целиком при сбое финального checkpoint, поэтому наблюдаемое cart state остается old-or-complete, но не частичным.
+- M5.2-A4 также не требует migration: official checkpoint получил optional JSON-safe `checkout_suspended`, bounded return stage/mode, opaque 12-character navigation ID и independent 12-character summary session ID. Navigation context не копирует name/phone/address. Старые checkpoints используют отсутствующие keys как safe defaults; invalidated summary IDs не восстанавливаются из Telegram markup.
+- Complete A4 UX corrections также используют только optional checkpoint values: bounded `delivery_picker`, одноразовый `post_cancel_navigation_id` и transient `catalog_recovery_screen`. Picker содержит только даты/aware slot timestamps и opaque session, без contact PII; callback передаёт index, а не timestamp. Schema/Alembic и official saver tables не меняются.
+- Final A4 UX corrections, accepted 2026-11-24, добавляют только optional `stale_summary_navigation_id`; FAQ typing task и chat action в checkpoint не сохраняются. Root cart count и dish keyboard blocks вычисляются из существующего cart state. Cancel-checkout завершает старую session и использует отдельный `post_cancel_navigation_id`. DB schema, migrations, delivery settings и confirmed snapshots не меняются.
 - Validated name/phone/address находятся в checkpoint и поэтому являются PII. Unconfirmed draft очищается при cancel; до пяти confirmed snapshots суммарно сохраняются FIFO для M6. Production retention/pruning и удаление archive пока не определены.
 - `OrderSettingsRepository` читает `restaurant_settings['delivery_fee_minor']` внутри `SET TRANSACTION READ ONLY`; допускается только canonical non-negative integer string. Missing/invalid/negative value блокирует summary/confirmation.
+- Тот же repository fail closed читает `restaurant_timezone`, `delivery_schedule`, `delivery_slot_step_minutes`, `delivery_min_lead_minutes`, `delivery_booking_horizon_days`. `delivery_schedule` — JSON object с семью английскими weekday keys и массивами непересекающихся `["HH:MM", "HH:MM"]`; несколько интервалов в день разрешены, end исключён.
+- `python -m scripts.seed_settings` — явная DEV-only команда. Она вставляет только отсутствующие пять delivery-slot keys через `ON CONFLICT DO NOTHING`, не содержит и не меняет `delivery_fee_minor`, не выполняется на startup и не является M7 sync. Встроенное расписание синтетическое и демонстрирует формат, а не реальные часы ресторана.
+
+Будущий совместимый Google Sheets `Settings` format (не используется в M5.2-A4):
+
+| key | value | description | example |
+|---|---|---|---|
+| `restaurant_timezone` | IANA timezone | timezone ресторана | `Europe/Madrid` |
+| `delivery_schedule` | weekly JSON | интервалы доставки по дням | `{"monday":[["12:00","16:00"],["18:00","22:00"]],...}` |
+| `delivery_slot_step_minutes` | canonical integer | шаг slot grid | `30` |
+| `delivery_min_lead_minutes` | canonical integer | minimum lead | `60` |
+| `delivery_booking_horizon_days` | canonical integer | maximum local booking date offset | `7` |
+| `delivery_fee_minor` | canonical integer | EUR delivery fee in minor units | `350` |
 - В основной development-БД key установлен явной operator-операцией в `350` minor units. Это runtime data, не Alembic migration и не application default.
 - M5 не выполняет INSERT/UPDATE в `orders`, `order_items`, `calendar_jobs` или menu rows. Quote и confirmation остаются checkpoint draft; durable order появляется только в M6 после повторной проверки.
 

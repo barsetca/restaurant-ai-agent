@@ -1,9 +1,12 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 from telegram.error import TimedOut
 
+from app.agent.graph import build_agent_graph
 from app.agent.service import AgentService
 from app.bot.bootstrap import build_telegram_application, start_command
 from app.bot.handlers import (
@@ -23,6 +26,12 @@ def _agent_service(
     revision: int | None = None,
     confirmation_id: str | None = None,
     checkout_session_id: str | None = None,
+    summary_session_id: str | None = None,
+    delivery_picker: dict[str, object] | None = None,
+    post_cancel_navigation_id: str | None = None,
+    checkout_suspended: bool = False,
+    checkout_navigation_id: str | None = None,
+    stale_summary_navigation_id: str | None = None,
 ) -> tuple[AgentService, AsyncMock]:
     graph = AsyncMock()
     graph.ainvoke.return_value = {
@@ -30,6 +39,12 @@ def _agent_service(
         "order_stage": stage,
         "draft_revision": revision,
         "checkout_session_id": checkout_session_id,
+        "summary_session_id": summary_session_id,
+        "delivery_picker": delivery_picker,
+        "post_cancel_navigation_id": post_cancel_navigation_id,
+        "checkout_suspended": checkout_suspended,
+        "checkout_navigation_id": checkout_navigation_id,
+        "stale_summary_navigation_id": stale_summary_navigation_id,
         "pending_destructive_action": (
             {"confirmation_id": confirmation_id}
             if confirmation_id is not None
@@ -118,6 +133,43 @@ async def test_start_command_uses_agent_state_when_service_is_available() -> Non
     assert graph.ainvoke.await_args.args[0]["user_message"] == "/start"
 
 
+async def test_start_recovery_uses_only_resume_menu_cart_and_cancel_actions() -> None:
+    service, _ = _agent_service(
+        "У вас есть незавершённый заказ.\n\n"
+        "Все выбранные блюда и данные доставки сохранены.\n\n"
+        "Вы можете продолжить оформление или вернуться в меню.",
+        stage="awaiting_confirmation",
+        revision=9,
+        checkout_suspended=True,
+        checkout_navigation_id="session00009",
+    )
+    message = SimpleNamespace(reply_text=AsyncMock())
+    update = SimpleNamespace(
+        message=message, effective_chat=SimpleNamespace(id=111), update_id=1002
+    )
+    context = SimpleNamespace(
+        application=SimpleNamespace(
+            bot_data={
+                "agent_service": service,
+                "thread_id_hmac_secret": _HMAC_SECRET,
+                "thread_id_hmac_key_id": "v1",
+            }
+        )
+    )
+    await start_command(update, context)
+    text = message.reply_text.await_args.args[0]
+    markup = message.reply_text.await_args.kwargs["reply_markup"]
+    labels = [button.text for row in markup.inline_keyboard for button in row]
+    assert "черновик" not in text.casefold()
+    assert labels == [
+        "Вернуться к оформлению",
+        "Меню",
+        "Корзина",
+        "Отменить оформление",
+    ]
+    assert "Подтвердить" not in labels
+
+
 async def test_delivery_time_callback_is_forwarded_to_same_agent_thread() -> None:
     service, graph = _agent_service("Введите дату и время в формате ДД.ММ.ГГГГ ЧЧ:ММ.")
     callback_message = SimpleNamespace(reply_text=AsyncMock())
@@ -154,7 +206,7 @@ async def test_delivery_time_callback_is_forwarded_to_same_agent_thread() -> Non
 
 async def test_time_prompt_adds_two_inline_buttons() -> None:
     service, _ = _agent_service(
-        "Выберите время доставки: «Как можно скорее» или «Выбрать дату и время».",
+        "Выберите дату и время доставки:",
         stage="collecting_time",
         revision=3,
         checkout_session_id="session00001",
@@ -176,20 +228,23 @@ async def test_time_prompt_adds_two_inline_buttons() -> None:
     markup = message.reply_text.await_args.kwargs["reply_markup"]
     assert [button.text for button in markup.inline_keyboard[0]] == [
         "Как можно скорее",
-        "Выбрать дату и время",
+        "Дата и время",
     ]
-    assert [button.text for button in markup.inline_keyboard[1]] == [
+    assert [button.text for button in markup.inline_keyboard[3]] == [
         "Отменить оформление"
     ]
     assert markup.inline_keyboard[0][0].callback_data.endswith(":session00001")
-    assert markup.inline_keyboard[1][0].callback_data == (
+    assert markup.inline_keyboard[3][0].callback_data == (
         "order:cancel_checkout:3:session00001"
     )
 
 
 async def test_confirmation_summary_adds_revision_bound_actions() -> None:
     service, _ = _agent_service(
-        "Проверьте заказ:", stage="awaiting_confirmation", revision=7
+        "Проверьте заказ:",
+        stage="awaiting_confirmation",
+        revision=7,
+        summary_session_id="session00001",
     )
     message = SimpleNamespace(
         text="как можно скорее", chat_id=111, reply_text=AsyncMock()
@@ -211,13 +266,186 @@ async def test_confirmation_summary_adds_revision_bound_actions() -> None:
     assert [button.text for button in buttons] == [
         "Подтвердить",
         "Изменить",
-        "Отменить",
+        "Отменить заказ",
     ]
     assert [button.callback_data for button in buttons] == [
-        "order:confirm:7",
-        "order:edit:7",
-        "order:cancel:7",
+        "order:confirm:7:session00001",
+        "order:edit:7:session00001",
+        "order:cancel:7:session00001",
     ]
+
+
+async def test_stale_summary_warning_has_only_recovery_navigation() -> None:
+    service, _ = _agent_service(
+        "Этот итог заказа устарел. Пожалуйста, откройте актуальный итог заказа.",
+        stage="awaiting_confirmation",
+        revision=7,
+        summary_session_id="summary00001",
+        stale_summary_navigation_id="recovery0001",
+    )
+    message = SimpleNamespace(text="stale", chat_id=111, reply_text=AsyncMock())
+    update = SimpleNamespace(
+        message=message, effective_chat=SimpleNamespace(id=111), update_id=1010
+    )
+    context = SimpleNamespace(
+        application=SimpleNamespace(
+            bot_data={
+                "agent_service": service,
+                "thread_id_hmac_secret": _HMAC_SECRET,
+                "thread_id_hmac_key_id": "v1",
+            }
+        )
+    )
+    await text_message_handler(update, context)
+    markup = message.reply_text.await_args.kwargs["reply_markup"]
+    labels = [button.text for row in markup.inline_keyboard for button in row]
+    assert labels == ["Открыть итог заказа", "Меню", "Корзина", "Задать вопрос"]
+    assert not {"Подтвердить", "Изменить", "Отменить заказ"} & set(labels)
+    assert markup.inline_keyboard[0][0].callback_data == (
+        "order:open_summary:7:recovery0001"
+    )
+
+
+async def test_cancel_checkout_completion_has_fresh_menu_and_cart_navigation() -> None:
+    service, _ = _agent_service(
+        "Оформление отменено. Корзина сохранена.",
+        stage="idle",
+        revision=8,
+        post_cancel_navigation_id="navigate0001",
+    )
+    message = SimpleNamespace(text="cancel", chat_id=111, reply_text=AsyncMock())
+    update = SimpleNamespace(
+        message=message, effective_chat=SimpleNamespace(id=111), update_id=1011
+    )
+    context = SimpleNamespace(
+        application=SimpleNamespace(
+            bot_data={
+                "agent_service": service,
+                "thread_id_hmac_secret": _HMAC_SECRET,
+                "thread_id_hmac_key_id": "v1",
+            }
+        )
+    )
+    await text_message_handler(update, context)
+    buttons = message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0]
+    assert [button.text for button in buttons] == ["Меню", "Корзина"]
+    assert [button.callback_data for button in buttons] == [
+        "order:post_cancel_menu:8:navigate0001",
+        "order:post_cancel_cart:8:navigate0001",
+    ]
+
+
+async def test_concrete_time_requires_session_bound_confirmation() -> None:
+    service, _ = _agent_service(
+        "Ближайшее доступное время доставки: завтра, 12:00.",
+        stage="awaiting_time_confirmation",
+        revision=8,
+        checkout_session_id="session00002",
+    )
+    message = SimpleNamespace(text="ASAP", chat_id=111, reply_text=AsyncMock())
+    update = SimpleNamespace(
+        message=message, effective_chat=SimpleNamespace(id=111), update_id=1005
+    )
+    context = SimpleNamespace(
+        application=SimpleNamespace(
+            bot_data={
+                "agent_service": service,
+                "thread_id_hmac_secret": _HMAC_SECRET,
+                "thread_id_hmac_key_id": "v1",
+            }
+        )
+    )
+    await text_message_handler(update, context)
+    markup = message.reply_text.await_args.kwargs["reply_markup"]
+    assert [button.text for button in markup.inline_keyboard[0]] == [
+        "Подтвердить",
+        "Изменить",
+    ]
+    assert [button.callback_data for button in markup.inline_keyboard[0]] == [
+        "order:confirm_time:8:session00002",
+        "order:choose_other_time:8:session00002",
+    ]
+
+
+async def test_date_and_slot_picker_callbacks_are_bounded_and_contain_no_pii() -> None:
+    service, _ = _agent_service(
+        "Выберите дату доставки",
+        stage="awaiting_date_selection",
+        revision=12,
+        checkout_session_id="session00003",
+        delivery_picker={
+            "session_id": "session00003",
+            "editing": False,
+            "today": "2026-11-24",
+            "view": "dates",
+            "dates": [
+                "2026-11-24",
+                "2026-11-25",
+                "2026-11-26",
+                "2026-11-27",
+                "2026-11-28",
+                "2026-11-30",
+            ],
+            "slots": [],
+            "selected_date": None,
+            "date_page": 0,
+            "slot_page": 0,
+        },
+    )
+    message = SimpleNamespace(text="Выбрать время", chat_id=111, reply_text=AsyncMock())
+    update = SimpleNamespace(
+        message=message, effective_chat=SimpleNamespace(id=111), update_id=1006
+    )
+    context = SimpleNamespace(
+        application=SimpleNamespace(
+            bot_data={
+                "agent_service": service,
+                "thread_id_hmac_secret": _HMAC_SECRET,
+                "thread_id_hmac_key_id": "v1",
+            }
+        )
+    )
+    await text_message_handler(update, context)
+    markup = message.reply_text.await_args.kwargs["reply_markup"]
+    callbacks = [
+        button.callback_data for row in markup.inline_keyboard for button in row
+    ]
+    assert markup.inline_keyboard[0][0].text == "Как можно скорее"
+    assert markup.inline_keyboard[1][0].text == "Сегодня, 24 ноября, вт"
+    assert markup.inline_keyboard[2][0].text == "25 ноября, ср"
+    assert any(
+        button.text == "Следующие даты"
+        for row in markup.inline_keyboard
+        for button in row
+    )
+    assert all(len(value.encode()) <= 64 for value in callbacks)
+    assert all("Иван" not in value and "+34" not in value for value in callbacks)
+
+    service, _ = _agent_service(
+        "Выберите время доставки на 25.11.2026",
+        stage="awaiting_slot_selection",
+        revision=12,
+        checkout_session_id="session00003",
+        delivery_picker={
+            "session_id": "session00003",
+            "editing": False,
+            "today": "2026-11-24",
+            "view": "slots",
+            "dates": ["2026-11-25"],
+            "slots": ["2026-11-25T12:00:00+01:00"],
+            "selected_date": "2026-11-25",
+            "date_page": 0,
+            "slot_page": 0,
+        },
+    )
+    message = SimpleNamespace(text="Выбрать время", chat_id=111, reply_text=AsyncMock())
+    update.message = message
+    context.application.bot_data["agent_service"] = service
+    await text_message_handler(update, context)
+    slot_markup = message.reply_text.await_args.kwargs["reply_markup"]
+    slot_labels = [button.text for row in slot_markup.inline_keyboard for button in row]
+    assert "Другая дата" in slot_labels
+    assert "Назад" in slot_labels
 
 
 async def test_new_order_warning_adds_revision_bound_safety_actions() -> None:
@@ -372,3 +600,106 @@ def test_conversation_identity_changes_with_key_version_or_secret() -> None:
     )
     assert first != rotated
     assert rotated.startswith("telegram:v2:")
+
+
+def _faq_handler_fixture(assistant: object, bot: object):
+    service = AgentService(build_agent_graph(assistant))
+    message = SimpleNamespace(
+        text="Когда вы открыты?", chat_id=111, reply_text=AsyncMock()
+    )
+    update = SimpleNamespace(
+        message=message, effective_chat=SimpleNamespace(id=111), update_id=2001
+    )
+    application = SimpleNamespace(
+        bot=bot,
+        bot_data={
+            "agent_service": service,
+            "thread_id_hmac_secret": _HMAC_SECRET,
+            "thread_id_hmac_key_id": "v1",
+        },
+    )
+    return update, SimpleNamespace(application=application, bot=bot), message
+
+
+async def test_faq_typing_failure_does_not_lose_successful_answer() -> None:
+    assistant = SimpleNamespace(answer=AsyncMock(return_value="До 22:00."))
+    bot = SimpleNamespace(
+        send_chat_action=AsyncMock(side_effect=RuntimeError("synthetic"))
+    )
+    update, context, message = _faq_handler_fixture(assistant, bot)
+
+    await text_message_handler(update, context)
+
+    bot.send_chat_action.assert_awaited_once()
+    message.reply_text.assert_awaited_once_with("До 22:00.")
+
+
+async def test_long_faq_refreshes_typing_until_answer(monkeypatch) -> None:
+    release = asyncio.Event()
+
+    async def answer(_: str) -> str:
+        await release.wait()
+        return "До 22:00."
+
+    monkeypatch.setattr("app.bot.handlers._TYPING_REFRESH_SECONDS", 0.01)
+    bot = SimpleNamespace(send_chat_action=AsyncMock())
+    update, context, _ = _faq_handler_fixture(SimpleNamespace(answer=answer), bot)
+    task = asyncio.create_task(text_message_handler(update, context))
+    for _ in range(50):
+        if bot.send_chat_action.await_count >= 2:
+            break
+        await asyncio.sleep(0.005)
+    release.set()
+    await task
+    count = bot.send_chat_action.await_count
+    assert count >= 2
+    await asyncio.sleep(0.025)
+    assert bot.send_chat_action.await_count == count
+
+
+async def test_faq_exception_stops_typing_and_delivers_fallback(monkeypatch) -> None:
+    async def answer(_: str) -> str:
+        await asyncio.sleep(0.015)
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr("app.bot.handlers._TYPING_REFRESH_SECONDS", 0.005)
+    bot = SimpleNamespace(send_chat_action=AsyncMock())
+    update, context, message = _faq_handler_fixture(SimpleNamespace(answer=answer), bot)
+    await text_message_handler(update, context)
+    count = bot.send_chat_action.await_count
+    assert count >= 2
+    assert message.reply_text.await_count == 1
+    await asyncio.sleep(0.015)
+    assert bot.send_chat_action.await_count == count
+
+
+async def test_faq_cancellation_cleans_up_typing_task(monkeypatch) -> None:
+    entered = asyncio.Event()
+
+    async def answer(_: str) -> str:
+        entered.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    monkeypatch.setattr("app.bot.handlers._TYPING_REFRESH_SECONDS", 0.005)
+    bot = SimpleNamespace(send_chat_action=AsyncMock())
+    update, context, _ = _faq_handler_fixture(SimpleNamespace(answer=answer), bot)
+    task = asyncio.create_task(text_message_handler(update, context))
+    await entered.wait()
+    await asyncio.sleep(0.012)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    count = bot.send_chat_action.await_count
+    await asyncio.sleep(0.015)
+    assert bot.send_chat_action.await_count == count
+
+
+async def test_non_faq_route_does_not_start_typing() -> None:
+    assistant = SimpleNamespace(answer=AsyncMock(return_value="unreachable"))
+    bot = SimpleNamespace(send_chat_action=AsyncMock())
+    update, context, _ = _faq_handler_fixture(assistant, bot)
+    update.message.text = "!!!"
+    await text_message_handler(update, context)
+    bot.send_chat_action.assert_not_awaited()
+    assistant.answer.assert_not_awaited()

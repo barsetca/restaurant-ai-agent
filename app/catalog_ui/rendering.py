@@ -38,6 +38,7 @@ class RenderData(BaseModel):
     delivery_fee_minor: int | None = Field(default=None, ge=0)
     total_minor: int | None = Field(default=None, ge=0)
     cart_quantities: dict[str, int] = Field(default_factory=dict)
+    checkout_suspended: bool = False
 
 
 def format_eur(minor: int, currency: str = SUPPORTED_CURRENCY) -> str:
@@ -68,8 +69,10 @@ def _cart_quantity(data: RenderData, dish_id: UUID) -> int:
     return max(0, data.cart_quantities.get(str(dish_id), 0))
 
 
-def _cart_button() -> RenderedButton:
-    return _button("Корзина", CatalogActionKind.OPEN_CART)
+def _cart_button(data: RenderData) -> RenderedButton:
+    quantity = sum(item.quantity for item in data.cart.items) if data.cart else 0
+    label = f"🛒 Корзина ({quantity})" if quantity else "🛒 Корзина"
+    return _button(label, CatalogActionKind.OPEN_CART)
 
 
 def _quantity_controls(dish_id: str, quantity: int) -> list[RenderedButton]:
@@ -104,8 +107,7 @@ def render_screen(state: CatalogUiState, data: RenderData) -> RenderedScreen:
     if screen is CatalogScreen.HOME:
         text = "<b>🍽 Ресторан</b>\n\nВыберите блюдо из меню."
         rows.append([_button("Меню", CatalogActionKind.OPEN_CATEGORIES)])
-        if data.cart is not None and data.cart.items:
-            rows.append([_cart_button()])
+        rows.append([_cart_button(data)])
     elif screen is CatalogScreen.CATEGORIES:
         categories = data.categories.categories if data.categories else []
         text = "<b>📚 Категории меню</b>"
@@ -143,6 +145,7 @@ def render_screen(state: CatalogUiState, data: RenderData) -> RenderedScreen:
             )
         if navigation:
             rows.append(navigation)
+        rows.append([_cart_button(data)])
         rows.append([_button("Назад", CatalogActionKind.BACK)])
     elif screen is CatalogScreen.DISH_LIST:
         page = data.menu_page
@@ -180,7 +183,7 @@ def render_screen(state: CatalogUiState, data: RenderData) -> RenderedScreen:
             )
         if navigation:
             rows.append(navigation)
-        rows.append([_button("Категории", CatalogActionKind.BACK), _cart_button()])
+        rows.append([_button("Категории", CatalogActionKind.BACK), _cart_button(data)])
         text = "\n".join(lines)
     elif screen is CatalogScreen.DISH_DETAIL:
         dish = data.dish
@@ -216,7 +219,7 @@ def render_screen(state: CatalogUiState, data: RenderData) -> RenderedScreen:
             text = "\n".join(lines)
             dish_id = str(dish.dish_id)
             rows.append(_quantity_controls(dish_id, quantity))
-        rows.append([_button("Назад", CatalogActionKind.BACK), _cart_button()])
+        rows.append([_button("Назад", CatalogActionKind.BACK), _cart_button(data)])
     elif screen is CatalogScreen.CART:
         cart = data.cart
         lines = ["<b>🛒 Корзина</b>"]
@@ -253,6 +256,16 @@ def render_screen(state: CatalogUiState, data: RenderData) -> RenderedScreen:
                         f"{format_eur(line_total, cart.currency)}"
                     )
                 dish_id = str(item.dish_id)
+                rows.append(
+                    [
+                        _button(
+                            _label(item.name)[:64],
+                            CatalogActionKind.DISH_NOOP,
+                            target=dish_id,
+                            requires_acknowledged_screen=True,
+                        )
+                    ]
+                )
                 rows.append(_quantity_controls(dish_id, item.quantity))
                 rows.append(
                     [
@@ -290,23 +303,64 @@ def render_screen(state: CatalogUiState, data: RenderData) -> RenderedScreen:
             problem = problem or cart.has_unavailable_items
         checkout_available = bool(cart and cart.items and not problem)
         rows.append([_button("Продолжить выбор", CatalogActionKind.CONTINUE_CATALOG)])
-        if checkout_available:
+        if cart and cart.items:
             rows.append(
                 [
                     _button(
-                        "Оформить заказ",
+                        "Очистить корзину",
+                        CatalogActionKind.CLEAR_CART,
+                        requires_acknowledged_screen=True,
+                    )
+                ]
+            )
+        if checkout_available or data.checkout_suspended:
+            rows.append(
+                [
+                    _button(
+                        "Продолжить оформление"
+                        if data.checkout_suspended
+                        else "Оформить заказ",
                         CatalogActionKind.CHECKOUT,
                         requires_acknowledged_screen=True,
                     )
                 ]
             )
-        else:
+        if data.checkout_suspended:
+            rows.append(
+                [
+                    _button(
+                        "Отменить оформление",
+                        CatalogActionKind.CANCEL_CHECKOUT,
+                        requires_acknowledged_screen=True,
+                    )
+                ]
+            )
+        elif not data.checkout_suspended:
             lines.append("Оформление сейчас недоступно.")
         text = "\n".join(lines)
     else:  # pragma: no cover - enum exhaustiveness guard
         raise ValueError("unsupported screen")
     if len(text) > MAX_TEXT_LENGTH:
         text = text[: MAX_TEXT_LENGTH - 1].rstrip() + "…"
+    if data.checkout_suspended and screen is not CatalogScreen.CART:
+        rows.append(
+            [
+                _button(
+                    "Вернуться к оформлению",
+                    CatalogActionKind.CHECKOUT,
+                    requires_acknowledged_screen=True,
+                )
+            ]
+        )
+        rows.append(
+            [
+                _button(
+                    "Отменить оформление",
+                    CatalogActionKind.CANCEL_CHECKOUT,
+                    requires_acknowledged_screen=True,
+                )
+            ]
+        )
     return RenderedScreen(
         screen=screen,
         text=text,

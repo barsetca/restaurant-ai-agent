@@ -1,4 +1,6 @@
 import logging
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar, Token
 from typing import Any, Protocol
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -13,6 +15,21 @@ from app.orders.contracts import InteractionEvent, OrderActionPlan, OrderIntentP
 from app.orders.dialog import OrderDialog
 
 logger = logging.getLogger(__name__)
+
+FaqStartHook = Callable[[], Awaitable[None]]
+_FAQ_START_HOOK: ContextVar[FaqStartHook | None] = ContextVar(
+    "faq_start_hook", default=None
+)
+
+
+def set_faq_start_hook(hook: FaqStartHook | None) -> Token[FaqStartHook | None]:
+    """Install a task-local Telegram feedback hook without checkpoint state."""
+    return _FAQ_START_HOOK.set(hook)
+
+
+def reset_faq_start_hook(token: Token[FaqStartHook | None]) -> None:
+    _FAQ_START_HOOK.reset(token)
+
 
 ORDER_PLACEHOLDER_MESSAGE = (
     "Оформление заказов пока недоступно. Сейчас я могу ответить на вопросы о ресторане."
@@ -126,12 +143,17 @@ def build_agent_graph(
             return {"intent": "replay", "response": response, "error_code": error_code}
         if isinstance(state.get("catalog_transition"), dict):
             return {"intent": "catalog"}
-        if state.get("catalog_order_action") == "checkout":
+        if state.get("catalog_order_action") in {
+            "checkout",
+            "resume_checkout",
+            "clear",
+        }:
+            catalog_action = state.get("catalog_order_action")
             return {
                 "intent": "order",
-                "action_proposal": OrderIntentProposal(action="checkout").model_dump(
-                    mode="json"
-                ),
+                "action_proposal": OrderIntentProposal(
+                    action=catalog_action
+                ).model_dump(mode="json"),
                 "turn_count": state.get("turn_count", 0) + 1,
             }
         if order_dialog is not None:
@@ -150,6 +172,15 @@ def build_agent_graph(
         }
 
     async def faq_node(state: AgentState) -> dict[str, Any]:
+        hook = _FAQ_START_HOOK.get()
+        if hook is not None:
+            try:
+                await hook()
+            except Exception as exc:
+                logger.warning(
+                    "FAQ processing feedback failed",
+                    extra={"exception_type": type(exc).__name__},
+                )
         if faq_assistant is None:
             logger.info(
                 "Agent route diagnostic",
@@ -253,6 +284,13 @@ def build_agent_graph(
                 "pending_action",
                 "pending_batch",
                 "candidates",
+                "checkout_suspended",
+                "checkout_return_stage",
+                "checkout_suspend_mode",
+                "checkout_navigation_id",
+                "summary_session_id",
+                "post_cancel_navigation_id",
+                "catalog_recovery_screen",
             }
             changes.update(
                 {key: value for key, value in business.items() if key in allowed}

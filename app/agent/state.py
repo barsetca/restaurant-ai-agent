@@ -17,6 +17,15 @@ class AgentState(TypedDict, total=False):
     callback_revision: int | None
     callback_confirmation_id: str | None
     checkout_session_id: str | None
+    checkout_suspended: bool
+    checkout_return_stage: str | None
+    checkout_suspend_mode: str | None
+    checkout_navigation_id: str | None
+    summary_session_id: str | None
+    delivery_picker: dict[str, Any] | None
+    post_cancel_navigation_id: str | None
+    catalog_recovery_screen: str | None
+    stale_summary_navigation_id: str | None
     highest_update_id: int | None
     processed_updates: list[dict[str, Any]]
     action_proposal: dict[str, Any] | None

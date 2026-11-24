@@ -32,12 +32,32 @@ OrderAction = Literal[
     "cancel_back",
     "time_asap",
     "time_manual",
+    "confirm_time",
+    "choose_other_time",
+    "select_time_date",
+    "select_time_slot",
+    "time_dates_next",
+    "time_dates_previous",
+    "time_slots_next",
+    "time_slots_previous",
+    "time_picker_back",
+    "time_picker_cancel",
     "confirm_new_order",
     "confirm_clear",
     "keep_current_order",
     "clarify_view_cart",
     "clarify_checkout",
     "cancel_checkout",
+    "confirm_cancel_checkout",
+    "keep_checkout",
+    "post_cancel_menu",
+    "post_cancel_cart",
+    "suspend_menu",
+    "suspend_cart",
+    "enter_faq",
+    "resume_checkout",
+    "open_summary",
+    "recover_stale_summary",
     "referenced_dish_info",
     "previous_order",
     "unknown",
@@ -53,6 +73,13 @@ OrderStage = Literal[
     "collecting_edit_phone",
     "collecting_edit_address",
     "collecting_edit_time",
+    "awaiting_time_confirmation",
+    "awaiting_edit_time_confirmation",
+    "awaiting_date_selection",
+    "awaiting_slot_selection",
+    "awaiting_edit_date_selection",
+    "awaiting_edit_slot_selection",
+    "awaiting_checkout_cancel_confirmation",
     "editing_cart",
     "awaiting_edit_choice",
     "awaiting_cancel_confirmation",
@@ -446,7 +473,7 @@ class PendingAction(OrderContract):
 
 
 class PendingDestructiveAction(OrderContract):
-    action: Literal["new_order", "clear", "cancel"]
+    action: Literal["new_order", "clear", "cancel", "cancel_checkout"]
     return_stage: OrderStage
     confirmation_id: str = Field(
         min_length=12, max_length=12, pattern=r"^[A-Za-z0-9_-]{12}$"
@@ -458,6 +485,7 @@ class PendingDestructiveAction(OrderContract):
             "awaiting_new_order_confirmation",
             "awaiting_clear_confirmation",
             "awaiting_cancel_confirmation",
+            "awaiting_checkout_cancel_confirmation",
         }:
             raise ValueError(
                 "destructive action cannot return to its confirmation stage"
@@ -549,6 +577,20 @@ class ContactData(OrderContract):
     phone: str | None = Field(default=None, max_length=32)
     address: str | None = Field(default=None, max_length=300)
     requested_at: str | None = Field(default=None, max_length=40)
+
+
+class DeliveryPickerState(OrderContract):
+    session_id: str = Field(
+        min_length=12, max_length=12, pattern=r"^[A-Za-z0-9_-]{12}$"
+    )
+    editing: bool = False
+    today: str = Field(max_length=10)
+    view: Literal["dates", "slots"] = "dates"
+    dates: list[str] = Field(default_factory=list, max_length=366)
+    slots: list[str] = Field(default_factory=list, max_length=96)
+    selected_date: str | None = Field(default=None, max_length=10)
+    date_page: int = Field(default=0, ge=0)
+    slot_page: int = Field(default=0, ge=0)
 
 
 class QuoteSnapshot(OrderContract):

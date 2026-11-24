@@ -9,9 +9,14 @@ from telegram.error import TimedOut
 
 from app.agent.graph import build_agent_graph
 from app.agent.service import AgentService
-from app.bot.catalog_runtime import run_catalog_update
+from app.bot.catalog_runtime import _mutate_cart, run_catalog_update
 from app.catalog_ui.callbacks import encode_callback
-from app.catalog_ui.models import CatalogActionKind, CatalogScreen, CatalogUiState
+from app.catalog_ui.models import (
+    CatalogAction,
+    CatalogActionKind,
+    CatalogScreen,
+    CatalogUiState,
+)
 from app.catalog_ui.rendering import (
     RenderData,
     acknowledge_render,
@@ -27,8 +32,38 @@ from app.menu.contracts import (
     DishDetail,
     InspectedCartItem,
 )
+from app.orders.dialog import OrderDialog
 
 DISH_ID = UUID("11111111-1111-1111-1111-111111111111")
+
+
+@pytest.mark.asyncio
+async def test_suspended_checkout_cart_mutation_preserves_contacts_and_stage() -> None:
+    values = {
+        "order_stage": "collecting_address",
+        "checkout_suspended": True,
+        "checkout_return_stage": "collecting_address",
+        "checkout_suspend_mode": "catalog",
+        "checkout_navigation_id": "session00001",
+        "cart": [{"dish_id": str(DISH_ID), "quantity": 1}],
+        "contacts": {
+            "customer_name": "Иван Тестов",
+            "phone": "+34600000001",
+        },
+        "quote_snapshot": {"fingerprint": "stale"},
+        "draft_revision": 7,
+    }
+    updated, business, _ = await _mutate_cart(
+        FakeMenu(),
+        values,
+        CatalogAction(kind=CatalogActionKind.INCREMENT, target=str(DISH_ID)),
+    )
+    assert updated["cart"][0]["quantity"] == 2
+    assert business["draft_revision"] == 8
+    assert business["quote_snapshot"] is None
+    assert business["order_stage"] == "collecting_address"
+    assert updated["contacts"] == values["contacts"]
+    assert updated["checkout_navigation_id"] == "session00001"
 
 
 class FakeMenu:
@@ -799,6 +834,134 @@ async def test_checkout_requires_current_nonempty_cart_and_is_replay_safe() -> N
     delivery.assert_awaited_once()
 
 
+async def test_empty_suspended_cart_still_delivers_resume_without_losing_context() -> (
+    None
+):
+    graph = build_agent_graph(
+        None,
+        checkpointer=InMemorySaver(),
+        order_dialog=OrderDialog(FakeMenu, object(), None),
+    )
+    service = AgentService(graph, persistence_required=True)
+    config = {"configurable": {"thread_id": "empty-suspended-resume"}}
+    ui = CatalogUiState(
+        active_screen=CatalogScreen.CART,
+        requested_screen=CatalogScreen.CART,
+    )
+    rendered = render_screen(
+        ui,
+        RenderData(
+            cart=CartInspection(
+                items=[],
+                available_subtotal_minor=0,
+                has_unavailable_items=False,
+            ),
+            checkout_suspended=True,
+        ),
+    )
+    active = acknowledge_render(
+        prepare_render(ui, rendered, token="token011", draft_revision=7),
+        token="token011",
+        message_id=42,
+    )
+    contacts = {"customer_name": "Иван Тестов", "phone": "+34600000001"}
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [],
+            "contacts": contacts,
+            "draft_revision": 7,
+            "order_stage": "collecting_address",
+            "checkout_suspended": True,
+            "checkout_return_stage": "collecting_address",
+            "checkout_suspend_mode": "cart",
+            "checkout_navigation_id": "session00001",
+        },
+    )
+    delivery = AsyncMock()
+    outcome = await run_catalog_update(
+        service=service,
+        menu_factory=FakeMenu,
+        bot=SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock()),
+        chat_id=1,
+        conversation_id="empty-suspended-resume",
+        update_id=122,
+        payload=payload_for(active, CatalogActionKind.CHECKOUT),
+        callback_message_id=42,
+        checkout_delivery=delivery,
+    )
+    assert outcome == "checkout"
+    response = delivery.await_args.args[0]
+    assert response.error_code == "empty_cart"
+    values = (await graph.aget_state(config)).values
+    assert values["checkout_suspended"] is True
+    assert values["checkout_navigation_id"] == "session00001"
+    assert values["contacts"] == contacts
+
+
+async def test_suspended_catalog_cancel_routes_to_destructive_confirmation() -> None:
+    graph = build_agent_graph(
+        None,
+        checkpointer=InMemorySaver(),
+        order_dialog=OrderDialog(FakeMenu, object(), None),
+    )
+    service = AgentService(graph, persistence_required=True)
+    config = {"configurable": {"thread_id": "catalog-cancel-checkout"}}
+    ui = CatalogUiState(
+        active_screen=CatalogScreen.CATEGORIES,
+        requested_screen=CatalogScreen.CATEGORIES,
+    )
+    rendered = render_screen(
+        ui,
+        RenderData(
+            categories=CategoryList(categories=[]),
+            cart=CartInspection(
+                items=[], available_subtotal_minor=0, has_unavailable_items=False
+            ),
+            checkout_suspended=True,
+        ),
+    )
+    active = acknowledge_render(
+        prepare_render(ui, rendered, token="token012", draft_revision=7),
+        token="token012",
+        message_id=42,
+    )
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [{"dish_id": str(DISH_ID), "quantity": 1}],
+            "contacts": {"customer_name": "Иван Тестов"},
+            "draft_revision": 7,
+            "order_stage": "collecting_phone",
+            "checkout_suspended": True,
+            "checkout_return_stage": "collecting_phone",
+            "checkout_suspend_mode": "catalog",
+            "checkout_navigation_id": "session00001",
+        },
+    )
+    delivery = AsyncMock()
+    outcome = await run_catalog_update(
+        service=service,
+        menu_factory=FakeMenu,
+        bot=SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock()),
+        chat_id=1,
+        conversation_id="catalog-cancel-checkout",
+        update_id=123,
+        payload=payload_for(active, CatalogActionKind.CANCEL_CHECKOUT),
+        callback_message_id=42,
+        checkout_delivery=delivery,
+    )
+    assert outcome == "cancel_checkout"
+    response = delivery.await_args.args[0]
+    assert response.order_stage == "awaiting_checkout_cancel_confirmation"
+    assert response.text == (
+        "Отменить оформление? Введённые контакты будут удалены, корзина сохранится."
+    )
+    assert response.destructive_confirmation_id is not None
+
+
 async def test_concurrent_same_thread_mutations_apply_at_most_one_active_screen() -> (
     None
 ):
@@ -844,3 +1007,77 @@ async def test_concurrent_same_thread_mutations_apply_at_most_one_active_screen(
         [{"dish_id": str(DISH_ID), "quantity": 2}],
     )
     assert bot.edit_message_text.await_count == 1
+
+
+async def test_fresh_cart_checkout_ignores_inherited_order_callback_envelope() -> None:
+    order = OrderDialog(FakeMenu, object(), None)  # settings are not read before name
+    graph = build_agent_graph(None, checkpointer=InMemorySaver(), order_dialog=order)
+    service = AgentService(graph, persistence_required=True)
+    config = {"configurable": {"thread_id": "fresh-checkout-after-increment"}}
+    active = active_detail(revision=7)
+    await graph.aupdate_state(
+        config,
+        {
+            "catalog_ui": active.to_checkpoint(),
+            "cart": [{"dish_id": str(DISH_ID), "quantity": 1}],
+            "draft_revision": 7,
+            "order_stage": "idle",
+            "callback_action": "confirm",
+            "callback_revision": 1,
+            "callback_confirmation_id": "oldsummary01",
+        },
+    )
+    bot = SimpleNamespace(
+        send_message=AsyncMock(),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="fresh-checkout-after-increment",
+            update_id=201,
+            payload=payload_for(active, CatalogActionKind.INCREMENT),
+            callback_message_id=42,
+        )
+        == "delivered"
+    )
+    ui = CatalogUiState.from_checkpoint(
+        (await graph.aget_state(config)).values["catalog_ui"]
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="fresh-checkout-after-increment",
+            update_id=202,
+            payload=payload_for(ui, CatalogActionKind.OPEN_CART),
+            callback_message_id=42,
+        )
+        == "delivered"
+    )
+    cart_ui = CatalogUiState.from_checkpoint(
+        (await graph.aget_state(config)).values["catalog_ui"]
+    )
+    delivery = AsyncMock()
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="fresh-checkout-after-increment",
+            update_id=203,
+            payload=payload_for(cart_ui, CatalogActionKind.CHECKOUT),
+            callback_message_id=42,
+            checkout_delivery=delivery,
+        )
+        == "checkout"
+    )
+    response = delivery.await_args.args[0]
+    assert response.error_code is None
+    assert response.order_stage == "collecting_name"

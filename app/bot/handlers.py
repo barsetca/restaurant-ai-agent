@@ -1,6 +1,8 @@
 import asyncio
+from datetime import date, datetime
 import logging
 import re
+from contextlib import suppress
 from hashlib import sha256
 from hmac import new as new_hmac
 from time import perf_counter
@@ -8,16 +10,117 @@ from typing import Any
 
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 
 from app.agent.service import AgentResponse, AgentService
 from app.bot.catalog_runtime import run_catalog_update
 from app.catalog_ui.callbacks import decode_callback
+from app.catalog_ui.models import CatalogScreen
 from app.rag.answer_service import FALLBACK_MESSAGE
 
 logger = logging.getLogger(__name__)
 _CONNECT_RETRY_ATTEMPTS = 2
 _CONNECT_RETRY_DELAY_SECONDS = 0.1
+_MONTHS = (
+    "",
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
+_WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+_TYPING_REFRESH_SECONDS = 4.0
+_EXTERNAL_ORDER_CALLBACK_ACTIONS = {
+    "confirm",
+    "edit",
+    "cancel",
+    "edit_cart",
+    "edit_name",
+    "edit_phone",
+    "edit_address",
+    "edit_time",
+    "return_summary",
+    "cancel_yes",
+    "cancel_back",
+    "time_asap",
+    "time_manual",
+    "confirm_time",
+    "choose_other_time",
+    "time_dates_next",
+    "time_dates_previous",
+    "time_slots_next",
+    "time_slots_previous",
+    "time_picker_back",
+    "time_picker_cancel",
+    "cancel_checkout",
+    "confirm_cancel_checkout",
+    "keep_checkout",
+    "post_cancel_menu",
+    "post_cancel_cart",
+    "suspend_menu",
+    "suspend_cart",
+    "enter_faq",
+    "resume_checkout",
+    "open_summary",
+    "confirm_new_order",
+    "confirm_clear",
+    "keep_current_order",
+    "clarify_view_cart",
+    "clarify_checkout",
+}
+
+
+class _TypingIndicator:
+    """Own one bounded chat-action task for a single FAQ response lifecycle."""
+
+    def __init__(self, bot: Any, chat_id: int, *, interval: float = 4.0) -> None:
+        self._bot = bot
+        self._chat_id = chat_id
+        self._interval = interval
+        self._task: asyncio.Task[None] | None = None
+        self._first_attempt = asyncio.Event()
+
+    async def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._run())
+        await self._first_attempt.wait()
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is None:
+            return
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    async def _run(self) -> None:
+        try:
+            while True:
+                try:
+                    await self._bot.send_chat_action(
+                        chat_id=self._chat_id, action=ChatAction.TYPING
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Telegram typing action failed",
+                        extra={"exception_type": type(exc).__name__},
+                    )
+                finally:
+                    self._first_attempt.set()
+                await asyncio.sleep(self._interval)
+        finally:
+            self._first_attempt.set()
 
 
 def _button(
@@ -36,6 +139,77 @@ def _response_markup(result: AgentResponse) -> InlineKeyboardMarkup | None:
     revision = result.draft_revision
     if revision is None:
         return None
+    if result.stale_summary_navigation_id is not None:
+        recovery_id = result.stale_summary_navigation_id
+        return InlineKeyboardMarkup(
+            [
+                [_button("Открыть итог заказа", "open_summary", revision, recovery_id)],
+                [
+                    _button("Меню", "suspend_menu", revision, recovery_id),
+                    _button("Корзина", "suspend_cart", revision, recovery_id),
+                ],
+                [_button("Задать вопрос", "enter_faq", revision, recovery_id)],
+            ]
+        )
+    if (
+        result.checkout_suspended
+        and result.checkout_navigation_id is not None
+        and result.order_stage
+        not in {"awaiting_clear_confirmation", "awaiting_checkout_cancel_confirmation"}
+    ):
+        rows = [
+            [
+                _button(
+                    "Вернуться к оформлению",
+                    "resume_checkout",
+                    revision,
+                    result.checkout_navigation_id,
+                )
+            ]
+        ]
+        rows.append(
+            [
+                _button(
+                    "Меню", "suspend_menu", revision, result.checkout_navigation_id
+                ),
+                _button(
+                    "Корзина",
+                    "suspend_cart",
+                    revision,
+                    result.checkout_navigation_id,
+                ),
+            ]
+        )
+        rows.append(
+            [
+                _button(
+                    "Отменить оформление",
+                    "cancel_checkout",
+                    revision,
+                    result.checkout_navigation_id,
+                )
+            ]
+        )
+        return InlineKeyboardMarkup(rows)
+    if result.post_cancel_navigation_id is not None:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    _button(
+                        "Меню",
+                        "post_cancel_menu",
+                        revision,
+                        result.post_cancel_navigation_id,
+                    ),
+                    _button(
+                        "Корзина",
+                        "post_cancel_cart",
+                        revision,
+                        result.post_cancel_navigation_id,
+                    ),
+                ]
+            ]
+        )
     if result.clarification_id is not None:
         return InlineKeyboardMarkup(
             [
@@ -67,12 +241,156 @@ def _response_markup(result: AgentResponse) -> InlineKeyboardMarkup | None:
                         "Как можно скорее", "time_asap", revision, checkout_session_id
                     ),
                     _button(
-                        "Выбрать дату и время",
+                        "Дата и время",
                         "time_manual",
                         revision,
                         checkout_session_id,
                     ),
                 ],
+                [
+                    _button("Меню", "suspend_menu", revision, checkout_session_id),
+                    _button("Корзина", "suspend_cart", revision, checkout_session_id),
+                ],
+                [_button("Задать вопрос", "enter_faq", revision, checkout_session_id)],
+                [
+                    _button(
+                        "Отменить оформление",
+                        "cancel_checkout",
+                        revision,
+                        checkout_session_id,
+                    )
+                ],
+            ]
+        )
+    if (
+        result.order_stage
+        in {"awaiting_date_selection", "awaiting_edit_date_selection"}
+        and checkout_session_id is not None
+        and isinstance(result.delivery_picker, dict)
+    ):
+        dates = result.delivery_picker.get("dates")
+        page = result.delivery_picker.get("date_page", 0)
+        if not isinstance(dates, list) or not isinstance(page, int):
+            return None
+        rows = []
+        rows.append(
+            [
+                _button(
+                    "Как можно скорее",
+                    "time_asap",
+                    revision,
+                    checkout_session_id,
+                )
+            ]
+        )
+        today = date.fromisoformat(str(result.delivery_picker.get("today")))
+        for index in range(page, min(page + 5, len(dates))):
+            selected = date.fromisoformat(str(dates[index]))
+            prefix = "Сегодня, " if selected == today else ""
+            rows.append(
+                [
+                    _button(
+                        f"{prefix}{selected.day} {_MONTHS[selected.month]}, "
+                        f"{_WEEKDAYS[selected.weekday()]}",
+                        f"time_date_{index}",
+                        revision,
+                        checkout_session_id,
+                    )
+                ]
+            )
+        navigation = []
+        if page > 0:
+            navigation.append(
+                _button(
+                    "Предыдущие даты",
+                    "time_dates_previous",
+                    revision,
+                    checkout_session_id,
+                )
+            )
+        if page + 5 < len(dates):
+            navigation.append(
+                _button(
+                    "Следующие даты",
+                    "time_dates_next",
+                    revision,
+                    checkout_session_id,
+                )
+            )
+        if navigation:
+            rows.append(navigation)
+        rows.append(
+            [_button("Назад", "time_picker_cancel", revision, checkout_session_id)]
+        )
+        return InlineKeyboardMarkup(rows)
+    if (
+        result.order_stage
+        in {"awaiting_slot_selection", "awaiting_edit_slot_selection"}
+        and checkout_session_id is not None
+        and isinstance(result.delivery_picker, dict)
+    ):
+        slots = result.delivery_picker.get("slots")
+        page = result.delivery_picker.get("slot_page", 0)
+        if not isinstance(slots, list) or not isinstance(page, int):
+            return None
+        rows = []
+        visible = range(page, min(page + 12, len(slots)))
+        slot_buttons = [
+            _button(
+                datetime.fromisoformat(str(slots[index])).strftime("%H:%M"),
+                f"time_slot_{index}",
+                revision,
+                checkout_session_id,
+            )
+            for index in visible
+        ]
+        rows.extend(
+            slot_buttons[index : index + 3] for index in range(0, len(slot_buttons), 3)
+        )
+        navigation = []
+        if page > 0:
+            navigation.append(
+                _button("Раньше", "time_slots_previous", revision, checkout_session_id)
+            )
+        if page + 12 < len(slots):
+            navigation.append(
+                _button("Позже", "time_slots_next", revision, checkout_session_id)
+            )
+        if navigation:
+            rows.append(navigation)
+        rows.append(
+            [_button("Другая дата", "time_picker_back", revision, checkout_session_id)]
+        )
+        rows.append(
+            [_button("Назад", "time_picker_cancel", revision, checkout_session_id)]
+        )
+        return InlineKeyboardMarkup(rows)
+    if (
+        result.order_stage
+        in {"awaiting_time_confirmation", "awaiting_edit_time_confirmation"}
+        and checkout_session_id is not None
+    ):
+        return InlineKeyboardMarkup(
+            [
+                [
+                    _button(
+                        "Подтвердить",
+                        "confirm_time",
+                        revision,
+                        checkout_session_id,
+                    ),
+                    _button(
+                        "Изменить",
+                        "choose_other_time",
+                        revision,
+                        checkout_session_id,
+                    ),
+                ],
+                [
+                    _button("Меню", "suspend_menu", revision, checkout_session_id),
+                    _button("Корзина", "suspend_cart", revision, checkout_session_id),
+                ],
+                [_button("Задать вопрос", "enter_faq", revision, checkout_session_id)],
                 [
                     _button(
                         "Отменить оформление",
@@ -98,23 +416,36 @@ def _response_markup(result: AgentResponse) -> InlineKeyboardMarkup | None:
         return InlineKeyboardMarkup(
             [
                 [
+                    _button("Меню", "suspend_menu", revision, checkout_session_id),
+                    _button("Корзина", "suspend_cart", revision, checkout_session_id),
+                ],
+                [_button("Задать вопрос", "enter_faq", revision, checkout_session_id)],
+                [
                     _button(
                         "Отменить оформление",
                         "cancel_checkout",
                         revision,
                         checkout_session_id,
                     )
-                ]
+                ],
             ]
         )
     if result.order_stage == "awaiting_confirmation":
+        summary_session_id = result.summary_session_id
+        if summary_session_id is None:
+            return None
         return InlineKeyboardMarkup(
             [
                 [
-                    _button("Подтвердить", "confirm", revision),
-                    _button("Изменить", "edit", revision),
-                    _button("Отменить", "cancel", revision),
-                ]
+                    _button("Подтвердить", "confirm", revision, summary_session_id),
+                    _button("Изменить", "edit", revision, summary_session_id),
+                    _button("Отменить заказ", "cancel", revision, summary_session_id),
+                ],
+                [
+                    _button("Меню", "suspend_menu", revision, summary_session_id),
+                    _button("Корзина", "suspend_cart", revision, summary_session_id),
+                ],
+                [_button("Задать вопрос", "enter_faq", revision, summary_session_id)],
             ]
         )
     if result.order_stage == "awaiting_edit_choice":
@@ -143,8 +474,35 @@ def _response_markup(result: AgentResponse) -> InlineKeyboardMarkup | None:
         return InlineKeyboardMarkup(
             [
                 [
-                    _button("Да, отменить", "cancel_yes", revision, confirmation_id),
+                    _button(
+                        "Да, отменить заказ",
+                        "cancel_yes",
+                        revision,
+                        confirmation_id,
+                    ),
                     _button("Вернуться", "cancel_back", revision, confirmation_id),
+                ]
+            ]
+        )
+    if result.order_stage == "awaiting_checkout_cancel_confirmation":
+        confirmation_id = result.destructive_confirmation_id
+        if confirmation_id is None:
+            return None
+        return InlineKeyboardMarkup(
+            [
+                [
+                    _button(
+                        "Да, отменить оформление",
+                        "confirm_cancel_checkout",
+                        revision,
+                        confirmation_id,
+                    ),
+                    _button(
+                        "Продолжить оформление",
+                        "keep_checkout",
+                        revision,
+                        confirmation_id,
+                    ),
                 ]
             ]
         )
@@ -290,6 +648,13 @@ async def _serialized_agent_delivery(
         await safe_send_reply(target, result.text, operation=operation)
         return result
     service, conversation_id = identity
+    bot = getattr(context, "bot", None) or getattr(context.application, "bot", None)
+    chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
+    typing = (
+        _TypingIndicator(bot, chat_id, interval=_TYPING_REFRESH_SECONDS)
+        if bot is not None and isinstance(chat_id, int)
+        else None
+    )
 
     async def deliver(result: AgentResponse) -> object:
         return await safe_send_reply(
@@ -302,15 +667,20 @@ async def _serialized_agent_delivery(
             operation=operation,
         )
 
-    return await service.handle_message_result_and_deliver(
-        message,
-        conversation_id,
-        getattr(update, "update_id", None),
-        deliver,
-        callback_action=callback_action,
-        callback_revision=callback_revision,
-        callback_confirmation_id=callback_confirmation_id,
-    )
+    try:
+        return await service.handle_message_result_and_deliver(
+            message,
+            conversation_id,
+            getattr(update, "update_id", None),
+            deliver,
+            callback_action=callback_action,
+            callback_revision=callback_revision,
+            callback_confirmation_id=callback_confirmation_id,
+            faq_start_hook=typing.start if typing is not None else None,
+        )
+    finally:
+        if typing is not None:
+            await typing.stop()
 
 
 def conversation_id_for_update(
@@ -409,6 +779,7 @@ async def menu_message_handler(
             conversation_id=conversation_id,
             update_id=getattr(update, "update_id", None),
             recovery=True,
+            recovery_screen=CatalogScreen.CATEGORIES,
         )
     except Exception as exc:
         logger.error(
@@ -513,6 +884,10 @@ async def order_callback_handler(
         prefix, action, raw_revision = parts[:3]
         if prefix != "order":
             return
+        if action not in _EXTERNAL_ORDER_CALLBACK_ACTIONS and not re.fullmatch(
+            r"time_(?:date|slot)_\d+", action
+        ):
+            return
         revision = int(raw_revision)
         confirmation_id = parts[3] if len(parts) == 4 else None
         if confirmation_id is not None and not re.fullmatch(
@@ -540,14 +915,38 @@ async def order_callback_handler(
         "cancel": "Отмена",
         "time_asap": "Как можно скорее",
         "time_manual": "Выбрать дату и время",
+        "confirm_time": "Подтвердить время",
+        "choose_other_time": "Выбрать другое время",
+        "confirm_cancel_checkout": "Да, отменить оформление",
+        "keep_checkout": "Продолжить оформление",
+        "post_cancel_menu": "Меню",
+        "post_cancel_cart": "Корзина",
+        "time_dates_next": "Следующие даты",
+        "time_dates_previous": "Предыдущие даты",
+        "time_slots_next": "Позже",
+        "time_slots_previous": "Раньше",
+        "time_picker_back": "Назад",
+        "time_picker_cancel": "Назад",
         "confirm_new_order": "Начать новый заказ",
         "confirm_clear": "Очистить корзину",
         "keep_current_order": "Оставить текущий",
         "clarify_view_cart": "Показать корзину",
         "clarify_checkout": "Перейти к оформлению",
         "cancel_checkout": "Отменить оформление",
-    }.get(action, "")
-    await _serialized_agent_delivery(
+        "suspend_menu": "Меню",
+        "suspend_cart": "Корзина",
+        "enter_faq": "Задать вопрос",
+        "resume_checkout": "Вернуться к оформлению",
+        "open_summary": "Открыть итог заказа",
+    }.get(
+        action,
+        "Выбрать дату"
+        if action.startswith("time_date_")
+        else "Выбрать время"
+        if action.startswith("time_slot_")
+        else "",
+    )
+    result = await _serialized_agent_delivery(
         update,
         context,
         query.message,
@@ -557,6 +956,58 @@ async def order_callback_handler(
         callback_revision=revision,
         callback_confirmation_id=confirmation_id,
     )
+    if action in {"suspend_menu", "suspend_cart"} and result.checkout_suspended:
+        identity = _telegram_identity(update, context)
+        menu_factory = context.application.bot_data.get("catalog_menu_factory")
+        bot = getattr(context, "bot", None) or getattr(context.application, "bot", None)
+        chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
+        if (
+            identity is not None
+            and callable(menu_factory)
+            and bot is not None
+            and isinstance(chat_id, int)
+        ):
+            service, conversation_id = identity
+            await run_catalog_update(
+                service=service,
+                menu_factory=menu_factory,
+                bot=bot,
+                chat_id=chat_id,
+                conversation_id=conversation_id,
+                update_id=None,
+                recovery=True,
+                recovery_screen=(
+                    CatalogScreen.CART
+                    if action == "suspend_cart"
+                    else CatalogScreen.CATEGORIES
+                ),
+            )
+    if result.catalog_recovery_screen in {"categories", "cart"}:
+        identity = _telegram_identity(update, context)
+        menu_factory = context.application.bot_data.get("catalog_menu_factory")
+        bot = getattr(context, "bot", None) or getattr(context.application, "bot", None)
+        chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
+        if (
+            identity is not None
+            and callable(menu_factory)
+            and bot is not None
+            and isinstance(chat_id, int)
+        ):
+            service, conversation_id = identity
+            await run_catalog_update(
+                service=service,
+                menu_factory=menu_factory,
+                bot=bot,
+                chat_id=chat_id,
+                conversation_id=conversation_id,
+                update_id=None,
+                recovery=True,
+                recovery_screen=(
+                    CatalogScreen.CART
+                    if result.catalog_recovery_screen == "cart"
+                    else CatalogScreen.CATEGORIES
+                ),
+            )
 
 
 # Backward-compatible import name used by existing tests.

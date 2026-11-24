@@ -127,11 +127,10 @@ def test_navigation_full_route_and_return_context() -> None:
     assert state.cart_return is not None and state.cart_return.offset == 5
     state = activate(navigate(state, action(CatalogActionKind.CONTINUE_CATALOG)))
     assert (state.requested_screen, state.category_id, state.offset) == (
-        CatalogScreen.DISH_LIST,
-        "Супы",
-        5,
+        CatalogScreen.CATEGORIES,
+        None,
+        0,
     )
-    state = activate(navigate(state, action(CatalogActionKind.BACK)))
     state = activate(navigate(state, action(CatalogActionKind.BACK)))
     assert state.requested_screen is CatalogScreen.HOME
 
@@ -155,14 +154,18 @@ def test_render_home_and_empty_categories() -> None:
     home = CatalogUiState()
     assert [
         button.label for row in render_screen(home, RenderData()).rows for button in row
-    ] == ["Меню"]
+    ] == ["Меню", "🛒 Корзина"]
     with_cart = render_screen(home, RenderData(cart=inspection()))
-    assert "Корзина" in [button.label for row in with_cart.rows for button in row]
+    assert "🛒 Корзина (2)" in [
+        button.label for row in with_cart.rows for button in row
+    ]
     categories = navigate(home, action(CatalogActionKind.OPEN_CATEGORIES))
     rendered = render_screen(
-        categories, RenderData(categories=CategoryList(categories=[]))
+        categories,
+        RenderData(categories=CategoryList(categories=[]), cart=inspection()),
     )
     assert "нет" in rendered.text
+    assert "🛒 Корзина (2)" in [button.label for row in rendered.rows for button in row]
 
 
 def test_home_cart_and_home_round_trip_preserves_business_state() -> None:
@@ -172,7 +175,7 @@ def test_home_cart_and_home_round_trip_preserves_business_state() -> None:
     cart = activate(navigate(home, action(CatalogActionKind.OPEN_CART)))
     assert cart.requested_screen is CatalogScreen.CART
     returned = activate(navigate(cart, action(CatalogActionKind.CONTINUE_CATALOG)))
-    assert returned.requested_screen is CatalogScreen.HOME
+    assert returned.requested_screen is CatalogScreen.CATEGORIES
     assert business == before
 
 
@@ -289,6 +292,23 @@ def test_cart_uses_authoritative_quote_and_has_line_mutations() -> None:
     assert CatalogActionKind.INCREMENT in actions
     assert CatalogActionKind.DECREMENT in actions
     assert CatalogActionKind.REMOVE in actions
+    assert CatalogActionKind.CLEAR_CART in actions
+    remove_button = next(
+        button
+        for row in rendered.rows
+        for button in row
+        if button.action.kind is CatalogActionKind.REMOVE
+    )
+    assert remove_button.label == "Удалить"
+    assert [button.label for row in rendered.rows[:3] for button in row] == [
+        "Суп & хлеб",
+        "−",
+        "2",
+        "+",
+        "Удалить",
+    ]
+    assert rendered.rows[0][0].action.kind is CatalogActionKind.DISH_NOOP
+    assert rendered.rows[0][0].action.target == str(DISH_ID)
     with_total = render_screen(
         state,
         RenderData(
@@ -300,6 +320,118 @@ def test_cart_uses_authoritative_quote_and_has_line_mutations() -> None:
     )
     assert "Доставка: 3,50 €" in with_total.text
     assert "Итого: 23,50 €" in with_total.text
+
+
+def test_suspended_catalog_and_cart_offer_direct_resume() -> None:
+    cart_state = CatalogUiState(
+        active_screen=CatalogScreen.CART, requested_screen=CatalogScreen.CART
+    )
+    cart_render = render_screen(
+        cart_state,
+        RenderData(cart=inspection(), checkout_suspended=True),
+    )
+    checkout = next(
+        button
+        for row in cart_render.rows
+        for button in row
+        if button.action.kind is CatalogActionKind.CHECKOUT
+    )
+    assert checkout.label == "Продолжить оформление"
+    assert (
+        sum(
+            button.action.kind is CatalogActionKind.CANCEL_CHECKOUT
+            for row in cart_render.rows
+            for button in row
+        )
+        == 1
+    )
+    ordinary = render_screen(cart_state, RenderData(cart=inspection()))
+    ordinary_checkout = next(
+        button
+        for row in ordinary.rows
+        for button in row
+        if button.action.kind is CatalogActionKind.CHECKOUT
+    )
+    assert ordinary_checkout.label == "Оформить заказ"
+
+    empty_suspended = render_screen(
+        cart_state,
+        RenderData(
+            cart=CartInspection(
+                items=[], available_subtotal_minor=0, has_unavailable_items=False
+            ),
+            checkout_suspended=True,
+        ),
+    )
+    assert any(
+        button.label == "Продолжить оформление"
+        for row in empty_suspended.rows
+        for button in row
+    )
+
+    categories = CatalogUiState(
+        active_screen=CatalogScreen.CATEGORIES,
+        requested_screen=CatalogScreen.CATEGORIES,
+    )
+    categories_render = render_screen(
+        categories,
+        RenderData(categories=CategoryList(categories=[]), checkout_suspended=True),
+    )
+    assert any(
+        button.label == "Вернуться к оформлению"
+        for row in categories_render.rows
+        for button in row
+    )
+    assert (
+        sum(
+            button.action.kind is CatalogActionKind.CANCEL_CHECKOUT
+            for row in categories_render.rows
+            for button in row
+        )
+        == 1
+    )
+
+
+def test_multiple_cart_items_render_as_sequential_stable_id_blocks() -> None:
+    long_name = "Очень длинное название блюда " * 4
+    cart = CartInspection(
+        items=[
+            InspectedCartItem(
+                dish_id=DISH_ID,
+                name="Тирамису",
+                quantity=2,
+                unit_price_minor=700,
+                line_total_minor=1400,
+                available=True,
+                missing=False,
+            ),
+            InspectedCartItem(
+                dish_id=OTHER_ID,
+                name=long_name,
+                quantity=1,
+                unit_price_minor=1200,
+                line_total_minor=1200,
+                available=True,
+                missing=False,
+            ),
+        ],
+        available_subtotal_minor=2600,
+        has_unavailable_items=False,
+    )
+    state = CatalogUiState(
+        active_screen=CatalogScreen.CART, requested_screen=CatalogScreen.CART
+    )
+    rendered = render_screen(state, RenderData(cart=cart))
+    assert [[button.label for button in row] for row in rendered.rows[:6]] == [
+        ["Тирамису"],
+        ["−", "2", "+"],
+        ["Удалить"],
+        [long_name[:64].rstrip()],
+        ["−", "1", "+"],
+        ["Удалить"],
+    ]
+    assert rendered.rows[0][0].action.target == str(DISH_ID)
+    assert rendered.rows[3][0].action.target == str(OTHER_ID)
 
 
 def test_quantity_controls_have_an_inert_current_quantity_button() -> None:
@@ -473,7 +605,7 @@ def test_category_pages_cover_every_target(count: int) -> None:
             == has_next
         )
         prepared = prepare_render(state, rendered, token=f"token{page_index:03d}")
-        assert len(prepared.pending_render.actions) <= 13
+        assert len(prepared.pending_render.actions) <= 14
         assert all(
             len(b.callback_data.encode("utf-8")) <= 64
             and "category-" not in b.callback_data

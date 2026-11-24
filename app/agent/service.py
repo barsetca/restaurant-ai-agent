@@ -9,7 +9,12 @@ from weakref import WeakValueDictionary
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langchain_core.runnables import RunnableConfig
 
-from app.agent.graph import FaqAnswerService, build_agent_graph
+from app.agent.graph import (
+    FaqAnswerService,
+    build_agent_graph,
+    reset_faq_start_hook,
+    set_faq_start_hook,
+)
 from app.orders.dialog import OrderDialog
 from app.agent.state import AgentState
 from app.rag.answer_service import FALLBACK_MESSAGE
@@ -44,6 +49,14 @@ class AgentResponse:
     destructive_confirmation_id: str | None = None
     clarification_id: str | None = None
     checkout_session_id: str | None = None
+    checkout_suspended: bool = False
+    checkout_suspend_mode: str | None = None
+    checkout_navigation_id: str | None = None
+    summary_session_id: str | None = None
+    delivery_picker: dict[str, Any] | None = None
+    post_cancel_navigation_id: str | None = None
+    catalog_recovery_screen: str | None = None
+    stale_summary_navigation_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +169,7 @@ class AgentService:
         callback_action: str | None = None,
         callback_revision: int | None = None,
         callback_confirmation_id: str | None = None,
+        faq_start_hook: Callable[[], Awaitable[None]] | None = None,
     ) -> AgentResponse:
         state_update, config = self._message_input(
             message,
@@ -166,9 +180,48 @@ class AgentService:
             callback_confirmation_id=callback_confirmation_id,
         )
         async with self.thread_lifecycle(conversation_id):
-            result = await self._invoke_result(state_update, config)
-            await deliver(result)
-            return result
+            state_update = await self._route_stale_summary_recovery_unlocked(
+                state_update, config
+            )
+            hook_token = set_faq_start_hook(faq_start_hook)
+            try:
+                result = await self._invoke_result(state_update, config)
+                await deliver(result)
+                return result
+            finally:
+                reset_faq_start_hook(hook_token)
+
+    async def _route_stale_summary_recovery_unlocked(
+        self,
+        state_update: AgentState,
+        config: RunnableConfig | None,
+    ) -> AgentState:
+        """Map only stale summary business callbacks to an internal safe route."""
+        if (
+            not self._persistence_required
+            or config is None
+            or state_update.get("callback_action") not in {"confirm", "edit", "cancel"}
+        ):
+            return state_update
+        snapshot = await self._graph.aget_state(config)
+        values = dict(snapshot.values)
+        if values.get("order_stage") != "awaiting_confirmation":
+            return state_update
+        current_revision = values.get("draft_revision")
+        current_session = values.get("summary_session_id")
+        if (
+            state_update.get("callback_revision") == current_revision
+            and isinstance(current_session, str)
+            and state_update.get("callback_confirmation_id") == current_session
+        ):
+            return state_update
+        routed = dict(state_update)
+        routed.update(
+            callback_action="recover_stale_summary",
+            callback_revision=current_revision,
+            callback_confirmation_id=None,
+        )
+        return routed  # type: ignore[return-value]
 
     async def checkpoint_values_unlocked(self, conversation_id: str) -> dict[str, Any]:
         snapshot = await self._graph.aget_state(
@@ -213,6 +266,40 @@ class AgentService:
                 "update_id": update_id,
                 "catalog_order_action": "checkout",
                 "catalog_order_ui": catalog_ui,
+                "callback_action": None,
+                "callback_revision": None,
+                "callback_confirmation_id": None,
+            },
+            config={"configurable": {"thread_id": conversation_id}},
+        )
+        return CatalogCheckoutResult(
+            response=self._result_to_response(result),
+            replayed=result.get("intent") == "replay",
+        )
+
+    async def start_catalog_order_action_unlocked(
+        self,
+        conversation_id: str,
+        update_id: int | None,
+        catalog_ui: dict[str, Any],
+        *,
+        action: str,
+        draft_revision: int,
+        confirmation_id: str | None = None,
+    ) -> CatalogCheckoutResult:
+        callback_action = (
+            action if action in {"resume_checkout", "cancel_checkout"} else None
+        )
+        result = await self._graph.ainvoke(
+            {
+                "user_message": "",
+                "conversation_id": conversation_id,
+                "update_id": update_id,
+                "catalog_order_action": action,
+                "catalog_order_ui": catalog_ui,
+                "callback_action": callback_action,
+                "callback_revision": draft_revision if callback_action else None,
+                "callback_confirmation_id": confirmation_id,
             },
             config={"configurable": {"thread_id": conversation_id}},
         )
@@ -273,6 +360,12 @@ class AgentService:
             else None
         )
         checkout_session_id = result.get("checkout_session_id")
+        checkout_navigation_id = result.get("checkout_navigation_id")
+        summary_session_id = result.get("summary_session_id")
+        delivery_picker = result.get("delivery_picker")
+        post_cancel_navigation_id = result.get("post_cancel_navigation_id")
+        catalog_recovery_screen = result.get("catalog_recovery_screen")
+        stale_summary_navigation_id = result.get("stale_summary_navigation_id")
         return AgentResponse(
             text=text,
             order_stage=result.get("order_stage")
@@ -290,6 +383,38 @@ class AgentService:
             ),
             checkout_session_id=(
                 checkout_session_id if isinstance(checkout_session_id, str) else None
+            ),
+            checkout_suspended=result.get("checkout_suspended") is True,
+            checkout_suspend_mode=(
+                result.get("checkout_suspend_mode")
+                if isinstance(result.get("checkout_suspend_mode"), str)
+                else None
+            ),
+            checkout_navigation_id=(
+                checkout_navigation_id
+                if isinstance(checkout_navigation_id, str)
+                else None
+            ),
+            summary_session_id=(
+                summary_session_id if isinstance(summary_session_id, str) else None
+            ),
+            delivery_picker=(
+                delivery_picker if isinstance(delivery_picker, dict) else None
+            ),
+            post_cancel_navigation_id=(
+                post_cancel_navigation_id
+                if isinstance(post_cancel_navigation_id, str)
+                else None
+            ),
+            catalog_recovery_screen=(
+                catalog_recovery_screen
+                if isinstance(catalog_recovery_screen, str)
+                else None
+            ),
+            stale_summary_navigation_id=(
+                stale_summary_navigation_id
+                if isinstance(stale_summary_navigation_id, str)
+                else None
             ),
         )
 

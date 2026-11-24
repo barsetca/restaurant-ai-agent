@@ -4,7 +4,7 @@
 
 This repository contains the infrastructure, FAQ RAG, hybrid LangGraph order dialog, PostgreSQL-backed conversation checkpoints, and read-only MCP menu tools for a single synthetic restaurant. FAQ data is read from Google Sheets, embedded through OpenAI, indexed in Qdrant, and converted into a grounded Russian answer. Order language is extracted into a strict proposal while deterministic code owns cart mutations, pricing, validation, and confirmation.
 
-Cart/contact/confirmed drafts persist in the official checkpoint. Durable order creation, Google Calendar, Menu/Settings sync, admin UI, and operator handoff are not implemented yet.
+Cart/contact/confirmed drafts persist in the official checkpoint. M5.2-A4 deterministic checkout and final Telegram UX were owner-accepted on 2026-11-24. Durable order creation, Google Calendar, Menu/Settings sync, admin UI, and operator handoff are not implemented yet.
 
 ## Architecture
 
@@ -17,7 +17,7 @@ Cart/contact/confirmed drafts persist in the official checkpoint. Durable order 
 - `app/agent` compiles one state-aware LangGraph with an official async PostgreSQL checkpointer; same-thread messages are serialized and Telegram update replay is bounded.
 - `app/orders` limits LLM authority to structured intent extraction and implements deterministic cart, contact, quote, and explicit confirmation rules.
 - `app/menu` performs bounded menu search and deterministic integer-minor-unit cart calculation in transaction-level read-only PostgreSQL sessions.
-- `app/catalog_ui` defines a Telegram-independent, pure five-screen catalog state, renderer, navigation and bounded callback protocol; it is not connected to the running bot yet.
+- `app/catalog_ui` defines the pure five-screen catalog state, renderer, navigation and bounded callback protocol used by the Telegram runtime.
 - `mcp_server` exposes six read-only tools over stdio: `search_menu`, `get_dish`, `calculate_cart`, `list_categories`, `browse_menu`, and `inspect_cart`; `app/mcp` contains the typed adapter and an application-scoped manager that reuses one initialized local child across Telegram operations.
 - PostgreSQL remains the application database; M2 does not use it as a second FAQ index-state store.
 
@@ -208,7 +208,7 @@ Cart inputs are bounded to 20 lines, quantity 1–20 per dish after aggregation,
 
 ## M5 cart and confirmation
 
-The Telegram order flow supports menu search/details, Russian word forms through canonical lookup plus PostgreSQL full-text fallback, atomic multi-item add, ordered multi-action plans for add/set/decrement/remove, clear/view, delivery contacts, ASAP or exact `DD.MM.YYYY HH:MM` delivery time, authoritative quote, and explicit confirmation. The read-only category tools do not yet imply a Telegram catalog UI. The LLM receives the current non-contact message plus a bounded allowlisted `OrderContext` and returns a typed proposal or cart plan; backend code resolves dish IDs and owns cart mutations, prices and validation. Stored contacts and full checkpoint are excluded from the LLM context; a user may nevertheless type personal data in an ordinary non-contact message. Multi-action dishes are resolved and validated before a candidate cart is committed in one state update.
+The Telegram order flow supports menu search/details, Russian word forms through canonical lookup plus PostgreSQL full-text fallback, atomic multi-item add, ordered multi-action plans for add/set/decrement/remove, clear/view, delivery contacts, concrete schedule-valid ASAP or exact `DD.MM.YYYY HH:MM` delivery time, authoritative quote, and explicit confirmation. The read-only category tools do not yet imply a Telegram catalog UI. The LLM receives the current non-contact message plus a bounded allowlisted `OrderContext` and returns a typed proposal or cart plan; backend code resolves dish IDs and owns cart mutations, prices and validation. Stored contacts and full checkpoint are excluded from the LLM context; a user may nevertheless type personal data in an ordinary non-contact message. Multi-action dishes are resolved and validated before a candidate cart is committed in one state update.
 
 Outside contact collection, bounded semantic clarification and server-side choices support safe continuation. During name, phone, address and time collection or editing, ordinary text is handled only by the deterministic validator for the expected field, without FAQ or LLM calls; the dedicated cancel-checkout callback preserves the cart. Session- and revision-bound callbacks reject stale actions, and the bounded update replay guard prevents duplicate mutations.
 
@@ -220,7 +220,16 @@ VALUES ('delivery_fee_minor', '350')
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
 ```
 
-The final summary has revision-bound inline actions: **Подтвердить / Изменить / Отменить**. Edit offers cart, name, phone, address, time, and fresh-summary choices; a real change invalidates the previous quote and requires explicit confirmation again. Cancel requires a second **Да, отменить** action. Stale callbacks are rejected before mutation. A cart-only strict typo fallback can propose a numbered candidate, but never silently selects it.
+Delivery-slot settings are also PostgreSQL runtime data. Add only missing synthetic DEV values with:
+
+```bash
+uv run python -m scripts.seed_settings
+# or: docker compose exec backend /app/.venv/bin/python -m scripts.seed_settings
+```
+
+The command uses `ON CONFLICT DO NOTHING`: it preserves all existing values and never inserts or updates `delivery_fee_minor`. Its weekly schedule is demonstrational, not confirmed restaurant delivery hours. M5.2-A4 does not use Google Sheets Settings or implement M7 sync. ASAP and manual selection both save a concrete timezone-aware timestamp and require **Подтвердить время / Выбрать другое время** before a fresh summary.
+
+The final summary has revision- and independent-session-bound inline actions: **Подтвердить / Изменить / Отменить заказ**. Checkout can be explicitly suspended into the catalog, cart, or FAQ without losing validated fields. FAQ mode is entered only by its session-bound button and supports multiple questions until explicit **Вернуться к оформлению**. Cart changes during suspension invalidate the quote but preserve contacts. Every rendered summary has a fresh opaque session ID, so buttons from an older summary cannot confirm, edit, or cancel after navigation and return. Edit offers cart, name, phone, address, time, and fresh-summary choices; time editing reuses the bounded date/slot button picker. A real change invalidates the previous quote and requires explicit confirmation again. Cancel requires a second destructive confirmation.
 
 Confirmation produces an immutable checkpoint `confirmed_order` for M6 and replies that the order has not yet been placed. «Новый заказ» archives it in FIFO order and starts an empty draft; at most five current/archive snapshots are retained per thread. `/start` is non-destructive and confirmed snapshots survive draft cancellation. Telegram responses use one sanitized delivery helper: only pre-delivery `ConnectError` gets one bounded retry; ambiguous timeouts are not retried. None of these actions writes `orders`, `order_items`, or `calendar_jobs`.
 
@@ -272,8 +281,8 @@ Live Google Sheets/OpenAI/Qdrant verification has passed on synthetic FAQ data, 
 
 ## Current status
 
-M1–M4 are accepted/READY. M5 remains **IN PROGRESS**. M5.2-A2.3 passed owner manual Telegram acceptance; M5.2-A3.1 through A3.4 (including LIVE-001 and persistent MCP lifecycle) are **ACCEPTED**. A3.4 Telegram LIVE verified replay-safe cart quantity changes, checkout entry/cancellation with preserved cart, and a persistent local stdio MCP child. Two concrete LIVE measurements reduced catalog mutation runtime from 1974.80 ms to 190.87 ms; this is not a latency guarantee or percentile. Real order confirmation was intentionally not exercised. M6 and M7 are **NOT STARTED**. No durable order or Calendar side effect exists in M5. Checkpoint PII retention/pruning, distributed multi-instance coordination, DB-backed persistent-MCP integration, crash injection, and multi-chat LIVE stress remain open. See [development status](docs/DEVELOPMENT_STATUS.md) for evidence and limits.
+M1–M4 are accepted/READY. M5 remains **IN PROGRESS**. M5.2-A2.3, A3.1 through A3.4, and A4 are accepted. Owner LIVE acceptance confirmed all 11 A4 Telegram UX requirements on 2026-11-24, including recovery/picker/cancellation UX. M6 and M7 are **NOT STARTED**. No durable order or Calendar side effect exists in M5. Checkpoint PII retention/pruning, distributed multi-instance coordination, controlled crash injection, and multi-chat LIVE stress remain open.
 
 ## Next milestones
 
-The next planned M5.2 increment is A4, subject to a separate owner task; it does not start automatically. M6 durable orders/Calendar and M7 admin/Menu/Settings sync remain future work. Checkpoint retention, distributed multi-instance coordination, evaluation and the remaining persistent-MCP verification risks stay open. See the [M5.2 design handoff](docs/M5_2_DESIGN_HANDOFF.md) and [project handoff](docs/PROJECT_HANDOFF.md).
+The next roadmap increment is M5.2-A5 optional images; it does not start automatically and requires a separate task. M6 durable orders/Calendar and M7 admin/Menu/Settings sync remain not started. Checkpoint retention, distributed multi-instance coordination, evaluation and the remaining persistent-MCP verification risks stay open.

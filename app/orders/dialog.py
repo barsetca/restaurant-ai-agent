@@ -7,7 +7,7 @@ from html import escape
 from secrets import token_urlsafe
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Any, Protocol
 from uuid import UUID, uuid4
@@ -24,10 +24,19 @@ from app.orders.cart import (
     set_quantity,
 )
 from app.orders.context import ContextBuilder, ContextSource
+from app.orders.delivery_slots import (
+    DeliverySettings,
+    available_delivery_dates,
+    delivery_slot_unavailability_reason,
+    delivery_slots_for_date,
+    is_delivery_slot_available,
+    nearest_delivery_slot,
+)
 from app.orders.contracts import (
     CartStateItem,
     ConfirmedOrder,
     ContactData,
+    DeliveryPickerState,
     OrderActionPlan,
     OrderIntentProposal,
     PendingClarification,
@@ -57,9 +66,12 @@ CHECKOUT_NOTICE = (
     "Не переживайте, если допустите ошибку: перед подтверждением заказа "
     "вы сможете проверить и изменить все введенные данные."
 )
+DELIVERY_TIME_PROMPT = "Выберите дату и время доставки:"
 MAX_CONFIRMED_SNAPSHOTS = 5
 FUZZY_MATCH_THRESHOLD = 0.86
 FUZZY_SEPARATION_MARGIN = 0.08
+DATE_PICKER_PAGE_SIZE = 5
+SLOT_PICKER_PAGE_SIZE = 12
 
 _CALLBACK_ACTIONS = {
     "confirm": "confirm",
@@ -75,7 +87,25 @@ _CALLBACK_ACTIONS = {
     "cancel_back": "cancel_back",
     "time_asap": "time_asap",
     "time_manual": "time_manual",
+    "confirm_time": "confirm_time",
+    "choose_other_time": "choose_other_time",
+    "time_dates_next": "time_dates_next",
+    "time_dates_previous": "time_dates_previous",
+    "time_slots_next": "time_slots_next",
+    "time_slots_previous": "time_slots_previous",
+    "time_picker_back": "time_picker_back",
+    "time_picker_cancel": "time_picker_cancel",
     "cancel_checkout": "cancel_checkout",
+    "confirm_cancel_checkout": "confirm_cancel_checkout",
+    "keep_checkout": "keep_checkout",
+    "post_cancel_menu": "post_cancel_menu",
+    "post_cancel_cart": "post_cancel_cart",
+    "suspend_menu": "suspend_menu",
+    "suspend_cart": "suspend_cart",
+    "enter_faq": "enter_faq",
+    "resume_checkout": "resume_checkout",
+    "open_summary": "open_summary",
+    "recover_stale_summary": "recover_stale_summary",
     "confirm_new_order": "confirm_new_order",
     "confirm_clear": "confirm_clear",
     "keep_current_order": "keep_current_order",
@@ -94,7 +124,36 @@ _CONTACT_STAGES = {
     "collecting_edit_address",
     "collecting_edit_time",
 }
-_CHECKOUT_CALLBACK_ACTIONS = {"time_asap", "time_manual", "cancel_checkout"}
+_TIME_CONFIRMATION_STAGES = {
+    "awaiting_time_confirmation",
+    "awaiting_edit_time_confirmation",
+}
+_DATE_PICKER_STAGES = {"awaiting_date_selection", "awaiting_edit_date_selection"}
+_SLOT_PICKER_STAGES = {"awaiting_slot_selection", "awaiting_edit_slot_selection"}
+_TIME_PICKER_STAGES = _DATE_PICKER_STAGES | _SLOT_PICKER_STAGES
+_CHECKOUT_CALLBACK_ACTIONS = {
+    "time_asap",
+    "time_manual",
+    "confirm_time",
+    "choose_other_time",
+    "select_time_date",
+    "select_time_slot",
+    "time_dates_next",
+    "time_dates_previous",
+    "time_slots_next",
+    "time_slots_previous",
+    "time_picker_back",
+    "time_picker_cancel",
+    "cancel_checkout",
+}
+_SUSPENDABLE_STAGES = _CONTACT_STAGES | {
+    *_TIME_CONFIRMATION_STAGES,
+    *_TIME_PICKER_STAGES,
+    "awaiting_confirmation",
+    "awaiting_edit_choice",
+    "editing_cart",
+}
+_SUMMARY_CALLBACK_ACTIONS = {"confirm", "edit", "cancel"}
 
 _CALLBACK_STAGES = {
     "confirm": {"awaiting_confirmation"},
@@ -108,9 +167,34 @@ _CALLBACK_STAGES = {
     "return_summary": {"awaiting_edit_choice", "editing_cart"},
     "cancel_yes": {"awaiting_cancel_confirmation"},
     "cancel_back": {"awaiting_cancel_confirmation"},
-    "time_asap": {"collecting_time", "collecting_edit_time"},
+    "time_asap": {
+        "collecting_time",
+        "collecting_edit_time",
+        "awaiting_date_selection",
+        "awaiting_edit_date_selection",
+    },
     "time_manual": {"collecting_time", "collecting_edit_time"},
-    "cancel_checkout": _CONTACT_STAGES,
+    "confirm_time": _TIME_CONFIRMATION_STAGES,
+    "choose_other_time": _TIME_CONFIRMATION_STAGES,
+    "select_time_date": _DATE_PICKER_STAGES,
+    "select_time_slot": _SLOT_PICKER_STAGES,
+    "time_dates_next": _DATE_PICKER_STAGES,
+    "time_dates_previous": _DATE_PICKER_STAGES,
+    "time_slots_next": _SLOT_PICKER_STAGES,
+    "time_slots_previous": _SLOT_PICKER_STAGES,
+    "time_picker_back": _TIME_PICKER_STAGES,
+    "time_picker_cancel": _TIME_PICKER_STAGES,
+    "cancel_checkout": _SUSPENDABLE_STAGES,
+    "confirm_cancel_checkout": {"awaiting_checkout_cancel_confirmation"},
+    "keep_checkout": {"awaiting_checkout_cancel_confirmation"},
+    "post_cancel_menu": {"idle"},
+    "post_cancel_cart": {"idle"},
+    "suspend_menu": _SUSPENDABLE_STAGES,
+    "suspend_cart": _SUSPENDABLE_STAGES,
+    "enter_faq": _SUSPENDABLE_STAGES,
+    "resume_checkout": _SUSPENDABLE_STAGES,
+    "open_summary": {"awaiting_confirmation"},
+    "recover_stale_summary": {"awaiting_confirmation"},
     "confirm_new_order": {"awaiting_new_order_confirmation"},
     "confirm_clear": {"awaiting_clear_confirmation"},
     "keep_current_order": {
@@ -125,7 +209,21 @@ _DESTRUCTIVE_CALLBACK_ACTIONS = {
     "keep_current_order",
     "cancel_yes",
     "cancel_back",
+    "confirm_cancel_checkout",
+    "keep_checkout",
 }
+
+
+def _callback_semantic(action: object) -> str:
+    if isinstance(action, str) and re.fullmatch(r"time_date_\d+", action):
+        return "select_time_date"
+    if isinstance(action, str) and re.fullmatch(r"time_slot_\d+", action):
+        return "select_time_slot"
+    return (
+        _CALLBACK_ACTIONS.get(action, "unknown")
+        if isinstance(action, str)
+        else "unknown"
+    )
 
 
 class MenuGateway(Protocol):
@@ -152,7 +250,7 @@ def _display_name(value: str) -> str:
     return value if len(value) <= 80 else value[:77] + "..."
 
 
-def _display_requested_at(value: str | None) -> str:
+def _display_requested_at(value: str | None, timezone: ZoneInfo | None = None) -> str:
     """Keep ISO/Madrid storage semantics, but never expose them in Telegram UI."""
     if value is None:
         return "Как можно скорее"
@@ -163,7 +261,19 @@ def _display_requested_at(value: str | None) -> str:
     except (TypeError, ValueError):
         # Invalid checkpoint content must not become a technical timestamp in UI.
         return "Время уточняется"
-    return parsed.astimezone(MADRID).strftime("%d.%m.%Y, %H:%M")
+    displayed = parsed.astimezone(timezone) if timezone is not None else parsed
+    return displayed.strftime("%d.%m.%Y, %H:%M")
+
+
+def _display_slot_choice(value: datetime, now: datetime) -> str:
+    local_now = now.astimezone(value.tzinfo)
+    if value.date() == local_now.date():
+        day = "сегодня"
+    elif value.date() == local_now.date() + timedelta(days=1):
+        day = "завтра"
+    else:
+        day = value.strftime("%d.%m.%Y")
+    return f"{day}, {value:%H:%M}"
 
 
 def _cart_from_state(state: dict[str, Any]) -> list[CartStateItem]:
@@ -350,7 +460,9 @@ def _validate_address(value: str) -> str | None:
     return cleaned if has_letter else None
 
 
-def _parse_requested_at(value: str, now: datetime) -> tuple[bool, str | None]:
+def _parse_requested_at(
+    value: str, now: datetime, timezone: ZoneInfo = MADRID
+) -> tuple[bool, str | None]:
     normalized = " ".join(value.casefold().strip().split())
     if normalized in {"как можно скорее", "как можно быстрей", "asap", "скорее"}:
         return True, None
@@ -361,10 +473,12 @@ def _parse_requested_at(value: str, now: datetime) -> tuple[bool, str | None]:
     if not re.fullmatch(r"\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}", normalized):
         return False, None
     try:
-        parsed = datetime.strptime(normalized, "%d.%m.%Y %H:%M").replace(tzinfo=MADRID)
+        parsed = datetime.strptime(normalized, "%d.%m.%Y %H:%M").replace(
+            tzinfo=timezone
+        )
     except ValueError:
         return False, None
-    if parsed <= now.astimezone(MADRID):
+    if parsed <= now.astimezone(timezone):
         return False, None
     return True, parsed.isoformat()
 
@@ -378,6 +492,15 @@ def _empty_draft_changes(state: dict[str, Any]) -> dict[str, Any]:
         "pending_destructive_action": None,
         "pending_clarification": None,
         "checkout_session_id": None,
+        "checkout_suspended": False,
+        "checkout_return_stage": None,
+        "checkout_suspend_mode": None,
+        "checkout_navigation_id": None,
+        "summary_session_id": None,
+        "delivery_picker": None,
+        "post_cancel_navigation_id": None,
+        "catalog_recovery_screen": None,
+        "stale_summary_navigation_id": None,
         "pending_batch": None,
         "candidates": [],
         "draft_revision": int(state.get("draft_revision", 0)) + 1,
@@ -512,14 +635,45 @@ class OrderDialog:
         stage = state.get("order_stage", "idle")
         callback_action = state.get("callback_action")
         if callback_action is not None:
-            action = _CALLBACK_ACTIONS.get(callback_action, "unknown")
+            action = _callback_semantic(callback_action)
             return classified(
                 "order",
                 OrderIntentProposal(action=action).model_dump(mode="json"),
                 llm_called=False,
             )
+        if _normalized_action_text(message) == "/start":
+            return classified(
+                "order",
+                OrderIntentProposal(action="start").model_dump(mode="json"),
+                llm_called=False,
+            )
+        if state.get("checkout_suspended") is True:
+            if state.get("checkout_suspend_mode") == "faq":
+                return classified("faq", None, llm_called=False)
+            return classified(
+                "order",
+                OrderIntentProposal(
+                    action="unknown",
+                    confidence="low",
+                    clarification=(
+                        "Оформление приостановлено. Используйте кнопку "
+                        "«Вернуться к оформлению»."
+                    ),
+                ).model_dump(mode="json"),
+                llm_called=False,
+            )
         if stage in _CONTACT_STAGES:
             return classified("order", None, llm_called=False)
+        if stage in _TIME_CONFIRMATION_STAGES | _TIME_PICKER_STAGES:
+            return classified(
+                "order",
+                OrderIntentProposal(
+                    action="unknown",
+                    confidence="low",
+                    clarification="Пожалуйста, подтвердите или измените.",
+                ).model_dump(mode="json"),
+                llm_called=False,
+            )
         if stage == "awaiting_confirmation":
             confirmation_action = _confirmation_text_intent(message)
             if confirmation_action is not None:
@@ -704,7 +858,11 @@ class OrderDialog:
         try:
             changes = await self._handle(state)
             next_stage = changes.get("order_stage", state.get("order_stage", "idle"))
-            if next_stage in _CONTACT_STAGES and not changes.get("checkout_session_id"):
+            if (
+                next_stage
+                in _CONTACT_STAGES | _TIME_CONFIRMATION_STAGES | _TIME_PICKER_STAGES
+                and not changes.get("checkout_session_id")
+            ):
                 current_session = state.get("checkout_session_id")
                 changes["checkout_session_id"] = (
                     current_session
@@ -768,6 +926,22 @@ class OrderDialog:
             "clarify_view_cart",
             "clarify_checkout",
             "cancel_checkout",
+            "suspend_menu",
+            "suspend_cart",
+            "enter_faq",
+            "resume_checkout",
+            "time_asap",
+            "time_manual",
+            "confirm_time",
+            "choose_other_time",
+            "select_time_date",
+            "select_time_slot",
+            "time_dates_next",
+            "time_dates_previous",
+            "time_slots_next",
+            "time_slots_previous",
+            "time_picker_back",
+            "time_picker_cancel",
         }
         if stage.startswith("collecting_") and proposal.action not in contact_guards:
             if plan is not None:
@@ -788,7 +962,86 @@ class OrderDialog:
         if action in _CLARIFICATION_CALLBACK_ACTIONS:
             return await self._resolve_clarification_callback(state, action)
         if action == "cancel_checkout":
-            return self._cancel_checkout(state)
+            return self._request_destructive_confirmation(
+                "cancel_checkout",
+                stage,
+                "awaiting_checkout_cancel_confirmation",
+                "Отменить оформление? Введённые контакты будут удалены, корзина сохранится.",
+            )
+        if action == "confirm_cancel_checkout":
+            return self._confirm_cancel_checkout(state)
+        if action == "keep_checkout":
+            return self._keep_current_order(state)
+        if action in {"post_cancel_menu", "post_cancel_cart"}:
+            return {
+                "post_cancel_navigation_id": None,
+                "catalog_recovery_screen": (
+                    "cart" if action == "post_cancel_cart" else "categories"
+                ),
+                "response": (
+                    "Открываю корзину."
+                    if action == "post_cancel_cart"
+                    else "Открываю меню."
+                ),
+                "error_code": None,
+            }
+        if action == "time_asap":
+            return await self._select_asap(state)
+        if action == "time_manual":
+            return await self._open_time_picker(
+                state, editing=stage == "collecting_edit_time"
+            )
+        if action == "confirm_time":
+            return await self._confirm_selected_time(state)
+        if action == "choose_other_time":
+            return await self._open_time_picker(
+                state, editing=stage == "awaiting_edit_time_confirmation"
+            )
+        if action == "select_time_date":
+            return await self._select_picker_date(state)
+        if action == "select_time_slot":
+            return await self._select_picker_slot(state)
+        if action in {
+            "time_dates_next",
+            "time_dates_previous",
+            "time_slots_next",
+            "time_slots_previous",
+            "time_picker_back",
+            "time_picker_cancel",
+        }:
+            return self._navigate_time_picker(state, action)
+        if action in {"suspend_menu", "suspend_cart", "enter_faq"}:
+            return self._suspend_checkout(state, action)
+        if action == "resume_checkout":
+            return await self._resume_checkout(state)
+        if action == "open_summary":
+            if not _cart_from_state(state):
+                return {
+                    "stale_summary_navigation_id": None,
+                    "catalog_recovery_screen": "cart",
+                    "response": "Корзина пуста. Добавьте блюда, чтобы продолжить оформление.",
+                    "error_code": "empty_cart",
+                }
+            contacts = _contacts_from_state(state)
+            next_stage, prompt = self._next_contact_prompt(contacts)
+            if next_stage is not None:
+                return {
+                    "stale_summary_navigation_id": None,
+                    "order_stage": next_stage,
+                    "checkout_session_id": token_urlsafe(9),
+                    "response": prompt,
+                    "error_code": None,
+                }
+            delivery = await self._settings.get_delivery_settings()
+            if not is_delivery_slot_available(
+                contacts.requested_at, self._now(), delivery
+            ):
+                changes = self._replacement_time_changes(state, delivery)
+                changes["stale_summary_navigation_id"] = None
+                return changes
+            return await self._prepare_quote(state, contacts)
+        if action == "recover_stale_summary":
+            return self._stale_summary_callback()
         if action == "referenced_dish_info":
             return await self._show_referenced_dish(state)
         if action == "previous_order":
@@ -866,12 +1119,14 @@ class OrderDialog:
             return self._clear_cart(state, stage)
         if action == "cancel":
             if _has_active_draft(state):
-                return self._request_destructive_confirmation(
+                changes = self._request_destructive_confirmation(
                     "cancel",
                     stage,
                     "awaiting_cancel_confirmation",
-                    "Отменить оформление и очистить активный черновик?",
+                    "Отменить заказ? Все выбранные блюда и введённые контакты будут удалены.",
                 )
+                changes["summary_session_id"] = None
+                return changes
             changes = _empty_draft_changes(state)
             changes.update(
                 confirmed_order=state.get("confirmed_order"),
@@ -882,6 +1137,7 @@ class OrderDialog:
         if action == "edit":
             return {
                 "order_stage": "awaiting_edit_choice",
+                "summary_session_id": None,
                 "response": "Что вы хотите изменить?",
                 "error_code": None,
             }
@@ -891,7 +1147,9 @@ class OrderDialog:
                 "response": "Измените корзину обычной командой, затем выберите «Вернуться к итогу».",
                 "error_code": None,
             }
-        if action in {"edit_name", "edit_phone", "edit_address", "edit_time"}:
+        if action == "edit_time":
+            return await self._open_time_picker(state, editing=True)
+        if action in {"edit_name", "edit_phone", "edit_address"}:
             prompts = {
                 "edit_name": ("collecting_edit_name", "Укажите новое имя получателя."),
                 "edit_phone": (
@@ -901,10 +1159,6 @@ class OrderDialog:
                 "edit_address": (
                     "collecting_edit_address",
                     "Укажите новый адрес доставки.",
-                ),
-                "edit_time": (
-                    "collecting_edit_time",
-                    "Выберите время доставки: «Как можно скорее» или «Выбрать дату и время».",
                 ),
             }
             next_stage, prompt = prompts[action]
@@ -921,9 +1175,16 @@ class OrderDialog:
                     "response": "Корзина пуста. Добавьте хотя бы одно блюдо.",
                     "error_code": "empty_cart",
                 }
-            return await self._prepare_quote(state, _contacts_from_state(state))
+            contacts = _contacts_from_state(state)
+            delivery = await self._settings.get_delivery_settings()
+            if not is_delivery_slot_available(
+                contacts.requested_at, self._now(), delivery
+            ):
+                return self._replacement_time_changes(state, delivery)
+            return await self._prepare_quote(state, contacts)
         if action == "cancel_yes":
             pending_data = state.get("pending_destructive_action")
+            pending = None
             if pending_data is not None:
                 try:
                     pending = PendingDestructiveAction.model_validate(pending_data)
@@ -940,7 +1201,10 @@ class OrderDialog:
             changes = _empty_draft_changes(state)
             changes.update(
                 confirmed_order=state.get("confirmed_order"),
-                response="Оформление отменено, черновик очищен.",
+                post_cancel_navigation_id=(
+                    pending.confirmation_id if pending is not None else token_urlsafe(9)
+                ),
+                response="Заказ отменён. Блюда и введённые контакты удалены.",
                 error_code=None,
             )
             return changes
@@ -961,15 +1225,9 @@ class OrderDialog:
                         "response": "Текущий заказ сохранен. Можно продолжить оформление.",
                         "error_code": None,
                     }
-            return {
-                "order_stage": "awaiting_confirmation",
-                "pending_destructive_action": None,
-                "response": _format_summary(
-                    QuoteSnapshot.model_validate(state.get("quote_snapshot")),
-                    _contacts_from_state(state),
-                ),
-                "error_code": None,
-            }
+            changes = await self._prepare_quote(state, _contacts_from_state(state))
+            changes["pending_destructive_action"] = None
+            return changes
         if action == "checkout":
             if not _cart_from_state(state):
                 return {
@@ -979,10 +1237,22 @@ class OrderDialog:
             contacts = _contacts_from_state(state)
             next_stage, prompt = self._next_contact_prompt(contacts)
             if next_stage is None:
+                delivery = await self._settings.get_delivery_settings()
+                if not is_delivery_slot_available(
+                    contacts.requested_at, self._now(), delivery
+                ):
+                    return self._replacement_time_changes(state, delivery)
                 return await self._prepare_quote(state, contacts)
             return {
                 "order_stage": next_stage,
                 "checkout_session_id": token_urlsafe(9),
+                "checkout_suspended": False,
+                "checkout_return_stage": None,
+                "checkout_suspend_mode": None,
+                "checkout_navigation_id": None,
+                "summary_session_id": None,
+                "post_cancel_navigation_id": None,
+                "catalog_recovery_screen": None,
                 "response": f"{CHECKOUT_NOTICE}\n\n{prompt}",
                 "error_code": None,
             }
@@ -1014,9 +1284,10 @@ class OrderDialog:
 
     @staticmethod
     def _validate_callback(state: dict[str, Any]) -> dict[str, Any] | None:
-        action = state.get("callback_action")
-        if action is None:
+        raw_action = state.get("callback_action")
+        if raw_action is None:
             return None
+        action = _callback_semantic(raw_action)
         if action in _CLARIFICATION_CALLBACK_ACTIONS:
             try:
                 pending = PendingClarification.model_validate(
@@ -1050,9 +1321,17 @@ class OrderDialog:
         expected_revision = state.get("callback_revision")
         current_revision = int(state.get("draft_revision", 0))
         if (
-            expected_revision != current_revision
-            or state.get("order_stage", "idle") not in _CALLBACK_STAGES[action]
-        ):
+            not (
+                action in {"resume_checkout", "cancel_checkout"}
+                and state.get("checkout_suspended") is True
+            )
+            and expected_revision != current_revision
+        ) or state.get("order_stage", "idle") not in _CALLBACK_STAGES[action]:
+            if (
+                action in _SUMMARY_CALLBACK_ACTIONS
+                and state.get("order_stage") == "awaiting_confirmation"
+            ):
+                return OrderDialog._stale_summary_callback()
             return {
                 "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
                 "error_code": "stale_callback",
@@ -1072,8 +1351,66 @@ class OrderDialog:
                     "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
                     "error_code": "stale_callback",
                 }
+        if action in _SUMMARY_CALLBACK_ACTIONS:
+            summary_session_id = state.get("summary_session_id")
+            if (
+                not isinstance(summary_session_id, str)
+                or state.get("callback_confirmation_id") != summary_session_id
+            ):
+                return OrderDialog._stale_summary_callback()
+        if action == "open_summary":
+            navigation_id = state.get("stale_summary_navigation_id")
+            if (
+                not isinstance(navigation_id, str)
+                or state.get("callback_confirmation_id") != navigation_id
+            ):
+                return OrderDialog._stale_callback()
+        if action in {"post_cancel_menu", "post_cancel_cart"}:
+            navigation_id = state.get("post_cancel_navigation_id")
+            if (
+                not isinstance(navigation_id, str)
+                or state.get("callback_confirmation_id") != navigation_id
+            ):
+                return {
+                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
+                    "error_code": "stale_callback",
+                }
+        if action in {"suspend_menu", "suspend_cart", "enter_faq"}:
+            authority = (
+                state.get("checkout_navigation_id")
+                if state.get("checkout_suspended") is True
+                else state.get("stale_summary_navigation_id")
+                if isinstance(state.get("stale_summary_navigation_id"), str)
+                else state.get("summary_session_id")
+                if state.get("order_stage") == "awaiting_confirmation"
+                else state.get("checkout_session_id")
+            )
+            if (
+                not isinstance(authority, str)
+                or state.get("callback_confirmation_id") != authority
+            ):
+                return {
+                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
+                    "error_code": "stale_callback",
+                }
+        if action == "resume_checkout":
+            navigation_id = state.get("checkout_navigation_id")
+            if (
+                state.get("checkout_suspended") is not True
+                or not isinstance(navigation_id, str)
+                or state.get("callback_confirmation_id") != navigation_id
+            ):
+                return {
+                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
+                    "error_code": "stale_callback",
+                }
         if action in _CHECKOUT_CALLBACK_ACTIONS:
-            checkout_session_id = state.get("checkout_session_id")
+            checkout_session_id = (
+                state.get("checkout_navigation_id")
+                if action == "cancel_checkout"
+                and state.get("checkout_suspended") is True
+                else state.get("checkout_session_id")
+            )
             if (
                 not isinstance(checkout_session_id, str)
                 or state.get("callback_confirmation_id") != checkout_session_id
@@ -1106,11 +1443,439 @@ class OrderDialog:
             quote_snapshot=None,
             pending_clarification=None,
             checkout_session_id=None,
+            checkout_suspended=False,
+            checkout_return_stage=None,
+            checkout_suspend_mode=None,
+            checkout_navigation_id=None,
+            summary_session_id=None,
+            delivery_picker=None,
+            post_cancel_navigation_id=None,
+            stale_summary_navigation_id=None,
+            catalog_recovery_screen=None,
             order_stage="idle",
             response="Оформление отменено. Корзина сохранена.",
             error_code=None,
         )
         return changes
+
+    @staticmethod
+    def _confirm_cancel_checkout(state: dict[str, Any]) -> dict[str, Any]:
+        try:
+            pending = PendingDestructiveAction.model_validate(
+                state.get("pending_destructive_action")
+            )
+        except ValidationError:
+            return OrderDialog._stale_callback()
+        if pending.action != "cancel_checkout":
+            return OrderDialog._stale_callback()
+        changes = OrderDialog._cancel_checkout(state)
+        changes["post_cancel_navigation_id"] = token_urlsafe(9)
+        return changes
+
+    @staticmethod
+    def _suspend_checkout(state: dict[str, Any], action: str) -> dict[str, Any]:
+        mode = {
+            "suspend_menu": "catalog",
+            "suspend_cart": "cart",
+            "enter_faq": "faq",
+        }[action]
+        return {
+            "checkout_suspended": True,
+            "checkout_return_stage": state.get("order_stage", "idle"),
+            "checkout_suspend_mode": mode,
+            "checkout_navigation_id": token_urlsafe(9),
+            "summary_session_id": None,
+            "stale_summary_navigation_id": None,
+            "quote_snapshot": (
+                None
+                if state.get("order_stage") == "awaiting_confirmation"
+                else state.get("quote_snapshot")
+            ),
+            "response": (
+                "Оформление приостановлено. Задайте вопрос — можно отправить несколько сообщений."
+                if mode == "faq"
+                else "Оформление приостановлено. Введённые данные сохранены."
+            ),
+            "error_code": None,
+        }
+
+    async def _select_asap(self, state: dict[str, Any]) -> dict[str, Any]:
+        delivery = await self._settings.get_delivery_settings()
+        slot = nearest_delivery_slot(self._now(), delivery)
+        if slot is None:
+            return {
+                "response": "К сожалению, на ближайшие дни свободного времени доставки нет.",
+                "error_code": "delivery_slot_unavailable",
+            }
+        editing = state.get("order_stage") in {
+            "collecting_edit_time",
+            "awaiting_edit_date_selection",
+        }
+        return self._time_candidate_changes(
+            state,
+            slot,
+            editing=editing,
+            prefix="Ближайшее доступное время доставки",
+        )
+
+    async def _open_time_picker(
+        self,
+        state: dict[str, Any],
+        *,
+        editing: bool,
+        explanation: str | None = None,
+    ) -> dict[str, Any]:
+        delivery = await self._settings.get_delivery_settings()
+        dates = available_delivery_dates(self._now(), delivery)
+        if not dates:
+            return {
+                "delivery_picker": None,
+                "response": "К сожалению, на ближайшие дни свободного времени доставки нет.",
+                "error_code": "delivery_slot_unavailable",
+            }
+        session_id = token_urlsafe(9)
+        picker = DeliveryPickerState(
+            session_id=session_id,
+            editing=editing,
+            today=self._now().astimezone(delivery.timezone).date().isoformat(),
+            dates=[item.isoformat() for item in dates],
+        )
+        response = "Выберите дату доставки"
+        if explanation:
+            response = f"{explanation}\n\n{response}"
+        return {
+            "delivery_picker": picker.model_dump(mode="json"),
+            "order_stage": (
+                "awaiting_edit_date_selection" if editing else "awaiting_date_selection"
+            ),
+            "checkout_session_id": session_id,
+            "summary_session_id": None,
+            "response": response,
+            "error_code": None,
+        }
+
+    async def _select_picker_date(self, state: dict[str, Any]) -> dict[str, Any]:
+        picker = self._picker_from_state(state)
+        raw_action = str(state.get("callback_action") or "")
+        index = int(raw_action.rsplit("_", 1)[-1])
+        if index >= len(picker.dates):
+            return self._stale_callback()
+        selected = date.fromisoformat(picker.dates[index])
+        delivery = await self._settings.get_delivery_settings()
+        slots = delivery_slots_for_date(selected, self._now(), delivery)
+        if not slots:
+            return await self._open_time_picker(
+                state,
+                editing=picker.editing,
+                explanation="Эта дата больше недоступна. Доступные даты обновлены.",
+            )
+        updated = picker.model_copy(
+            update={
+                "view": "slots",
+                "slots": [slot.isoformat() for slot in slots],
+                "selected_date": selected.isoformat(),
+                "slot_page": 0,
+            }
+        )
+        return {
+            "delivery_picker": updated.model_dump(mode="json"),
+            "order_stage": (
+                "awaiting_edit_slot_selection"
+                if picker.editing
+                else "awaiting_slot_selection"
+            ),
+            "response": f"Выберите время доставки на {selected:%d.%m.%Y}",
+            "error_code": None,
+        }
+
+    async def _select_picker_slot(self, state: dict[str, Any]) -> dict[str, Any]:
+        picker = self._picker_from_state(state)
+        raw_action = str(state.get("callback_action") or "")
+        index = int(raw_action.rsplit("_", 1)[-1])
+        if index >= len(picker.slots):
+            return self._stale_callback()
+        value = picker.slots[index]
+        delivery = await self._settings.get_delivery_settings()
+        if not is_delivery_slot_available(value, self._now(), delivery):
+            return self._replacement_time_changes(state, delivery)
+        return self._time_candidate_changes(
+            state,
+            datetime.fromisoformat(value),
+            editing=picker.editing,
+            prefix="Вы выбрали доставку",
+        )
+
+    def _navigate_time_picker(
+        self, state: dict[str, Any], action: str
+    ) -> dict[str, Any]:
+        picker = self._picker_from_state(state)
+        if action == "time_picker_cancel":
+            return {
+                "delivery_picker": None,
+                "order_stage": (
+                    "collecting_edit_time" if picker.editing else "collecting_time"
+                ),
+                "response": "Выберите время доставки.",
+                "error_code": None,
+            }
+        if action == "time_picker_back":
+            if picker.view == "slots":
+                updated = picker.model_copy(
+                    update={
+                        "view": "dates",
+                        "slots": [],
+                        "selected_date": None,
+                        "slot_page": 0,
+                    }
+                )
+                return {
+                    "delivery_picker": updated.model_dump(mode="json"),
+                    "order_stage": (
+                        "awaiting_edit_date_selection"
+                        if picker.editing
+                        else "awaiting_date_selection"
+                    ),
+                    "response": "Выберите дату доставки",
+                    "error_code": None,
+                }
+            return {
+                "delivery_picker": None,
+                "order_stage": (
+                    "collecting_edit_time" if picker.editing else "collecting_time"
+                ),
+                "response": "Выберите время доставки.",
+                "error_code": None,
+            }
+        if action in {"time_dates_next", "time_dates_previous"}:
+            delta = (
+                DATE_PICKER_PAGE_SIZE
+                if action.endswith("next")
+                else -DATE_PICKER_PAGE_SIZE
+            )
+            maximum = max(
+                0,
+                ((len(picker.dates) - 1) // DATE_PICKER_PAGE_SIZE)
+                * DATE_PICKER_PAGE_SIZE,
+            )
+            updated = picker.model_copy(
+                update={"date_page": min(max(0, picker.date_page + delta), maximum)}
+            )
+        else:
+            delta = (
+                SLOT_PICKER_PAGE_SIZE
+                if action.endswith("next")
+                else -SLOT_PICKER_PAGE_SIZE
+            )
+            maximum = max(
+                0,
+                ((len(picker.slots) - 1) // SLOT_PICKER_PAGE_SIZE)
+                * SLOT_PICKER_PAGE_SIZE,
+            )
+            updated = picker.model_copy(
+                update={"slot_page": min(max(0, picker.slot_page + delta), maximum)}
+            )
+        return {
+            "delivery_picker": updated.model_dump(mode="json"),
+            "response": (
+                "Выберите дату доставки"
+                if action in {"time_dates_next", "time_dates_previous"}
+                else f"Выберите время доставки на {picker.selected_date}"
+            ),
+            "error_code": None,
+        }
+
+    @staticmethod
+    def _picker_from_state(state: dict[str, Any]) -> DeliveryPickerState:
+        try:
+            return DeliveryPickerState.model_validate(state.get("delivery_picker"))
+        except ValidationError:
+            raise CartOperationError(
+                "Выбор времени устарел. Начните выбор заново."
+            ) from None
+
+    @staticmethod
+    def _stale_callback() -> dict[str, Any]:
+        return {
+            "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
+            "error_code": "stale_callback",
+        }
+
+    @staticmethod
+    def _stale_summary_callback() -> dict[str, Any]:
+        return {
+            "stale_summary_navigation_id": token_urlsafe(9),
+            "response": (
+                "Этот итог заказа устарел. Пожалуйста, откройте актуальный итог заказа."
+            ),
+            "error_code": "stale_callback",
+        }
+
+    def _time_candidate_changes(
+        self,
+        state: dict[str, Any],
+        slot: datetime,
+        *,
+        editing: bool,
+        prefix: str,
+    ) -> dict[str, Any]:
+        contacts = _contacts_from_state(state)
+        value = slot.isoformat()
+        changed = contacts.requested_at != value
+        contacts.requested_at = value
+        changes = _invalidated(state) if changed else {}
+        displayed_slot = (
+            _display_requested_at(value)
+            if prefix == "Вы выбрали доставку"
+            else _display_slot_choice(slot, self._now())
+        )
+        changes.update(
+            contacts=contacts.model_dump(mode="json"),
+            order_stage=(
+                "awaiting_edit_time_confirmation"
+                if editing
+                else "awaiting_time_confirmation"
+            ),
+            checkout_session_id=token_urlsafe(9),
+            summary_session_id=None,
+            stale_summary_navigation_id=None,
+            delivery_picker=None,
+            response=(
+                f"{prefix}: {displayed_slot}.\n\nПожалуйста, подтвердите или измените."
+            ),
+            error_code=None,
+        )
+        return changes
+
+    async def _confirm_selected_time(self, state: dict[str, Any]) -> dict[str, Any]:
+        contacts = _contacts_from_state(state)
+        delivery = await self._settings.get_delivery_settings()
+        if not is_delivery_slot_available(contacts.requested_at, self._now(), delivery):
+            return self._replacement_time_changes(state, delivery)
+        return await self._prepare_quote(state, contacts)
+
+    def _replacement_time_changes(
+        self, state: dict[str, Any], delivery: DeliverySettings
+    ) -> dict[str, Any]:
+        editing = state.get("order_stage") in {
+            "collecting_edit_time",
+            "awaiting_edit_time_confirmation",
+            "awaiting_edit_date_selection",
+            "awaiting_edit_slot_selection",
+        }
+        replacement = nearest_delivery_slot(self._now(), delivery)
+        if replacement is None:
+            return {
+                "order_stage": (
+                    "collecting_edit_time" if editing else "collecting_time"
+                ),
+                "checkout_session_id": token_urlsafe(9),
+                "summary_session_id": None,
+                "response": (
+                    "Ранее выбранное время доставки больше недоступно. "
+                    "К сожалению, на ближайшие дни свободного времени доставки нет."
+                ),
+                "error_code": "delivery_slot_unavailable",
+            }
+        return self._time_candidate_changes(
+            state,
+            replacement,
+            editing=editing,
+            prefix=(
+                "Ранее выбранное время доставки больше недоступно. "
+                "Ближайшее новое время доставки"
+            ),
+        )
+
+    async def _resume_checkout(self, state: dict[str, Any]) -> dict[str, Any]:
+        if not _cart_from_state(state):
+            return {
+                "response": "Корзина пуста. Добавьте хотя бы одно блюдо, затем продолжите оформление.",
+                "error_code": "empty_cart",
+            }
+        base = {
+            "checkout_suspended": False,
+            "checkout_return_stage": None,
+            "checkout_suspend_mode": None,
+            "checkout_navigation_id": None,
+            "summary_session_id": None,
+        }
+        return_stage = state.get("checkout_return_stage")
+        if return_stage in _TIME_PICKER_STAGES:
+            picker = self._picker_from_state(state)
+            session_id = token_urlsafe(9)
+            picker = picker.model_copy(update={"session_id": session_id})
+            base.update(
+                order_stage=return_stage,
+                checkout_session_id=session_id,
+                delivery_picker=picker.model_dump(mode="json"),
+                response=(
+                    "Выберите дату доставки"
+                    if picker.view == "dates"
+                    else f"Выберите время доставки на {picker.selected_date}"
+                ),
+                error_code=None,
+            )
+            return base
+        if isinstance(return_stage, str) and return_stage.startswith(
+            "collecting_edit_"
+        ):
+            prompts = {
+                "collecting_edit_name": "Укажите новое имя получателя.",
+                "collecting_edit_phone": "Укажите новый номер телефона.",
+                "collecting_edit_address": "Укажите новый адрес доставки.",
+                "collecting_edit_time": DELIVERY_TIME_PROMPT,
+            }
+            base.update(
+                order_stage=return_stage,
+                checkout_session_id=token_urlsafe(9),
+                response=prompts[return_stage],
+                error_code=None,
+            )
+            return base
+        contacts = _contacts_from_state(state)
+        if return_stage in _TIME_CONFIRMATION_STAGES:
+            delivery = await self._settings.get_delivery_settings()
+            if not is_delivery_slot_available(
+                contacts.requested_at, self._now(), delivery
+            ):
+                replacement_state = dict(state)
+                replacement_state["order_stage"] = return_stage
+                replacement = self._replacement_time_changes(
+                    replacement_state, delivery
+                )
+                base.update(replacement)
+                return base
+            selected = datetime.fromisoformat(contacts.requested_at or "")
+            base.update(
+                order_stage=return_stage,
+                checkout_session_id=token_urlsafe(9),
+                response=(
+                    "Вы выбрали доставку: "
+                    f"{_display_requested_at(selected.isoformat())}.\n\n"
+                    "Пожалуйста, подтвердите или измените."
+                ),
+                error_code=None,
+            )
+            return base
+        next_stage, prompt = self._next_contact_prompt(contacts)
+        if next_stage is not None:
+            base.update(
+                order_stage=next_stage,
+                checkout_session_id=token_urlsafe(9),
+                response=prompt,
+                error_code=None,
+            )
+            return base
+        delivery = await self._settings.get_delivery_settings()
+        if not is_delivery_slot_available(contacts.requested_at, self._now(), delivery):
+            replacement = self._replacement_time_changes(state, delivery)
+            base.update(replacement)
+            return base
+        quote_state = dict(state)
+        quote_state.update(base)
+        refreshed = await self._prepare_quote(quote_state, contacts)
+        base.update(refreshed)
+        return base
 
     async def _resolve_clarification_callback(
         self, state: dict[str, Any], action: str
@@ -1188,10 +1953,34 @@ class OrderDialog:
                 "Подтвержденный заказ сохранен и еще не размещен. "
                 "Чтобы оформить следующий, отправьте «Новый заказ»."
             )
-        elif state.get("order_stage", "idle") != "idle" or _cart_from_state(state):
+        elif state.get("order_stage", "idle") != "idle":
+            stage = state.get("order_stage", "idle")
+            navigation_id = token_urlsafe(9)
+            return {
+                "checkout_suspended": True,
+                "checkout_return_stage": (
+                    state.get("checkout_return_stage")
+                    if state.get("checkout_suspended") is True
+                    else stage
+                ),
+                "checkout_suspend_mode": "recovery",
+                "checkout_navigation_id": navigation_id,
+                "summary_session_id": None,
+                "quote_snapshot": (
+                    None
+                    if stage == "awaiting_confirmation"
+                    else state.get("quote_snapshot")
+                ),
+                "response": (
+                    "У вас есть незавершённый заказ.\n\n"
+                    "Все выбранные блюда и данные доставки сохранены.\n\n"
+                    "Вы можете продолжить оформление или вернуться в меню."
+                ),
+                "error_code": None,
+            }
+        elif _cart_from_state(state):
             response = (
-                "У вас есть незавершенный заказ. Можно продолжить оформление "
-                "или отправить «Отмена», чтобы очистить черновик."
+                "Корзина сохранена. Можно продолжить выбор или начать оформление."
             )
         else:
             response = "Здравствуйте! Можно посмотреть меню или начать новый заказ."
@@ -1312,16 +2101,28 @@ class OrderDialog:
     def _clear_cart(state: dict[str, Any], return_stage: str) -> dict[str, Any]:
         changes = _invalidated(state)
         editing_cart = return_stage == "editing_cart"
+        suspended = state.get("checkout_suspended") is True
         changes.update(
             cart=[],
-            contacts=state.get("contacts", {}) if editing_cart else {},
-            order_stage="editing_cart" if editing_cart else "idle",
+            contacts=(state.get("contacts", {}) if editing_cart or suspended else {}),
+            order_stage=(
+                return_stage
+                if suspended
+                else "editing_cart"
+                if editing_cart
+                else "idle"
+            ),
             pending_action=None,
             pending_destructive_action=None,
             pending_batch=None,
             candidates=[],
-            response="Корзина очищена."
-            + (" Добавьте блюда или вернитесь к итогу." if editing_cart else ""),
+            response=(
+                "Корзина очищена. Контакты и приостановленное оформление сохранены; "
+                "добавьте блюда и продолжите оформление."
+                if suspended
+                else "Корзина очищена."
+                + (" Добавьте блюда или вернитесь к итогу." if editing_cart else "")
+            ),
             error_code=None,
         )
         return changes
@@ -1750,9 +2551,11 @@ class OrderDialog:
             return "collecting_phone", "Укажите номер телефона."
         if contacts.address is None:
             return "collecting_address", "Укажите адрес доставки."
+        if contacts.requested_at is not None:
+            return None, ""
         return (
             "collecting_time",
-            "Выберите время доставки: «Как можно скорее» или «Выбрать дату и время».",
+            DELIVERY_TIME_PROMPT,
         )
 
     async def _handle_contact(self, state: dict[str, Any]) -> dict[str, Any]:
@@ -1800,35 +2603,60 @@ class OrderDialog:
                 )
             next_stage, prompt = (
                 "collecting_time",
-                "Выберите время доставки: «Как можно скорее» или «Выбрать дату и время».",
+                DELIVERY_TIME_PROMPT,
             )
         else:
             if value.casefold().strip() == "выбрать дату и время":
-                return {
-                    "response": "Введите дату и время в формате ДД.ММ.ГГГГ ЧЧ:ММ.",
-                    "error_code": None,
-                }
-            valid, requested_at = _parse_requested_at(value, self._now())
+                return await self._open_time_picker(state, editing=editing)
+            if value.casefold().strip() in {
+                "как можно скорее",
+                "как можно быстрей",
+                "asap",
+                "скорее",
+            }:
+                return await self._select_asap(state)
+            delivery = await self._settings.get_delivery_settings()
+            valid, requested_at = _parse_requested_at(
+                value, self._now(), delivery.timezone
+            )
             if not valid:
+                try:
+                    parsed_manual = datetime.strptime(
+                        value.strip(), "%d.%m.%Y %H:%M"
+                    ).replace(tzinfo=delivery.timezone)
+                except ValueError:
+                    parsed_manual = None
                 return {
-                    "response": "Введите будущее время в формате ДД.ММ.ГГГГ ЧЧ:ММ или выберите «Как можно скорее».",
+                    "response": (
+                        "Это время уже прошло. Выберите будущее время."
+                        if parsed_manual is not None
+                        and parsed_manual <= self._now().astimezone(delivery.timezone)
+                        else "Введите дату и время в формате ДД.ММ.ГГГГ ЧЧ:ММ или используйте кнопки выбора."
+                    ),
                     "error_code": "invalid_requested_at",
                 }
-            contacts.requested_at = requested_at
-            if editing:
-                return await self._finish_contact_edit(
-                    state, contacts, "requested_at", requested_at
+            if not is_delivery_slot_available(requested_at, self._now(), delivery):
+                reason = delivery_slot_unavailability_reason(
+                    requested_at, self._now(), delivery
                 )
-            changes = _invalidated(state)
-            quote_state = dict(state)
-            quote_state.update(changes)
-            quote_state["contacts"] = contacts.model_dump(mode="json")
-            quote_changes = await self._prepare_quote(quote_state, contacts)
-            changes.update(
-                quote_changes,
-                contacts=contacts.model_dump(mode="json"),
+                messages = {
+                    "lead": "До этого времени недостаточно минимального времени на подготовку.",
+                    "horizon": "Эта дата слишком далеко. Выберите более раннюю дату.",
+                    "step": "Время не совпадает с допустимым шагом слотов.",
+                    "closed": "В выбранный день или время доставка закрыта.",
+                    "past": "Это время уже прошло.",
+                    "invalid": "Не удалось распознать timezone-aware время.",
+                }
+                return {
+                    "response": messages.get(reason, "Это время доставки недоступно."),
+                    "error_code": "delivery_slot_unavailable",
+                }
+            return self._time_candidate_changes(
+                state,
+                datetime.fromisoformat(requested_at or ""),
+                editing=editing,
+                prefix="Вы выбрали доставку",
             )
-            return changes
         changes = _invalidated(state)
         changes.update(
             contacts=contacts.model_dump(mode="json"),
@@ -1848,6 +2676,20 @@ class OrderDialog:
         previous_contacts = _contacts_from_state(state)
         changed = getattr(previous_contacts, field) != value
         changes = _invalidated(state) if changed else {}
+        if contacts.requested_at is None:
+            changes.update(
+                contacts=contacts.model_dump(mode="json"),
+                quote_snapshot=None,
+                order_stage="collecting_time",
+                checkout_session_id=token_urlsafe(9),
+                summary_session_id=None,
+                response=(
+                    "Сохранён старый checkout без конкретного времени. "
+                    "Выберите время доставки."
+                ),
+                error_code=None,
+            )
+            return changes
         quote_state = dict(state)
         quote_state.update(changes)
         quote_state["contacts"] = contacts.model_dump(mode="json")
@@ -1879,6 +2721,12 @@ class OrderDialog:
         return {
             "quote_snapshot": snapshot.model_dump(mode="json"),
             "checkout_session_id": None,
+            "checkout_suspended": False,
+            "checkout_return_stage": None,
+            "checkout_suspend_mode": None,
+            "checkout_navigation_id": None,
+            "summary_session_id": token_urlsafe(9),
+            "stale_summary_navigation_id": None,
             "order_stage": "awaiting_confirmation",
             "response": _format_summary(snapshot, contacts),
             "error_code": None,
@@ -1893,6 +2741,9 @@ class OrderDialog:
                 "error_code": "confirmation_not_ready",
             }
         contacts = _contacts_from_state(state)
+        delivery = await self._settings.get_delivery_settings()
+        if not is_delivery_slot_available(contacts.requested_at, self._now(), delivery):
+            return self._replacement_time_changes(state, delivery)
         previous = QuoteSnapshot.model_validate(state.get("quote_snapshot"))
         refreshed = await self._prepare_quote(state, contacts)
         current = QuoteSnapshot.model_validate(refreshed["quote_snapshot"])
@@ -1917,6 +2768,7 @@ class OrderDialog:
         )
         return {
             "confirmed_order": confirmed.model_dump(mode="json"),
+            "summary_session_id": None,
             "order_stage": "confirmed",
             "response": CONFIRMED_MESSAGE,
             "error_code": None,

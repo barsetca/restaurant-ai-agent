@@ -86,22 +86,22 @@ def navigate(
         changes.update(requested_screen=CatalogScreen.HOME)
     elif (
         screen
-        in {CatalogScreen.HOME, CatalogScreen.DISH_LIST, CatalogScreen.DISH_DETAIL}
+        in {
+            CatalogScreen.HOME,
+            CatalogScreen.CATEGORIES,
+            CatalogScreen.DISH_LIST,
+            CatalogScreen.DISH_DETAIL,
+        }
         and kind is CatalogActionKind.OPEN_CART
     ):
         changes.update(requested_screen=CatalogScreen.CART, cart_return=_context(state))
     elif screen is CatalogScreen.CART and kind is CatalogActionKind.CONTINUE_CATALOG:
-        target = (
-            state.active_cart_return
-            or state.cart_return
-            or NavigationContext(screen=CatalogScreen.HOME)
-        )
         changes.update(
-            requested_screen=target.screen,
-            category_id=target.category_id,
-            offset=target.offset,
-            selected_dish_id=target.dish_id,
-            categories_offset=target.categories_offset,
+            requested_screen=CatalogScreen.CATEGORIES,
+            category_id=None,
+            offset=0,
+            selected_dish_id=None,
+            categories_offset=0,
             cart_return=None,
         )
     elif screen is CatalogScreen.CATEGORIES and kind in {

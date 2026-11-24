@@ -19,6 +19,7 @@ from app.bot.handlers import safe_send_reply
 from app.orders.contracts import ActionOutcome, ContextualOutcome
 from app.orders.dialog import CONFIRMED_MESSAGE, OrderDialog
 from app.orders.settings import DELIVERY_FEE_KEY, OrderSettingsRepository
+from scripts.seed_settings import DEV_RESTAURANT_SETTINGS
 
 
 def _database_url() -> str:
@@ -64,13 +65,20 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
     item_id = uuid4()
     marker = uuid4().hex
     thread_id = f"m5-test:{marker}"
-    previous_setting: str | None = None
+    seeded_settings = {DELIVERY_FEE_KEY: "350", **DEV_RESTAURANT_SETTINGS}
+    previous_settings: dict[str, str] = {}
 
     async with sessions() as session:
-        previous_setting = await session.scalar(
-            select(RestaurantSetting.value).where(
-                RestaurantSetting.key == DELIVERY_FEE_KEY
+        previous_settings = dict(
+            (
+                await session.execute(
+                    select(RestaurantSetting.key, RestaurantSetting.value).where(
+                        RestaurantSetting.key.in_(seeded_settings)
+                    )
+                )
             )
+            .tuples()
+            .all()
         )
         session.add(
             MenuItem(
@@ -87,7 +95,8 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
                 available=True,
             )
         )
-        await session.merge(RestaurantSetting(key=DELIVERY_FEE_KEY, value="350"))
+        for key, value in seeded_settings.items():
+            await session.merge(RestaurantSetting(key=key, value=value))
         await session.commit()
 
     extractor = ScriptedExtractor(f"M5 синтетическое блюдо {marker[:8]}")
@@ -116,8 +125,16 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
             await service.handle_message("Иван Тестов", thread_id, update_id=703)
             await service.handle_message("+34600000001", thread_id, update_id=704)
             await service.handle_message("Calle Sintética 10", thread_id, update_id=705)
-            summary = await service.handle_message_result(
+            selected_time = await service.handle_message_result(
                 "как можно скорее", thread_id, update_id=706
+            )
+            summary = await service.handle_message_result(
+                "Подтвердить время",
+                thread_id,
+                update_id=707,
+                callback_action="confirm_time",
+                callback_revision=selected_time.draft_revision,
+                callback_confirmation_id=selected_time.checkout_session_id,
             )
             assert "23,50 EUR" in summary.text
             initial_revision = summary.draft_revision
@@ -126,21 +143,22 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
             edit = await service.handle_message_result(
                 "Изменить заказ",
                 thread_id,
-                update_id=707,
+                update_id=708,
                 callback_action="edit",
                 callback_revision=initial_revision,
+                callback_confirmation_id=summary.summary_session_id,
             )
             assert edit.order_stage == "awaiting_edit_choice"
             edit_name = await service.handle_message_result(
                 "",
                 thread_id,
-                update_id=708,
+                update_id=709,
                 callback_action="edit_name",
                 callback_revision=initial_revision,
             )
             assert edit_name.order_stage == "collecting_edit_name"
             revised = await service.handle_message_result(
-                "Мария Тестова", thread_id, update_id=709
+                "Мария Тестова", thread_id, update_id=710
             )
             assert revised.order_stage == "awaiting_confirmation"
             assert revised.draft_revision == initial_revision + 1
@@ -148,25 +166,27 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
             stale = await service.handle_message_result(
                 "Подтверждаю",
                 thread_id,
-                update_id=710,
+                update_id=711,
                 callback_action="confirm",
                 callback_revision=initial_revision,
+                callback_confirmation_id=summary.summary_session_id,
             )
             assert stale.error_code == "stale_callback"
 
             cancel = await service.handle_message_result(
                 "Отмена",
                 thread_id,
-                update_id=711,
+                update_id=712,
                 callback_action="cancel",
                 callback_revision=revised.draft_revision,
+                callback_confirmation_id=revised.summary_session_id,
             )
             assert cancel.order_stage == "awaiting_cancel_confirmation"
             assert cancel.destructive_confirmation_id is not None
             back = await service.handle_message_result(
                 "",
                 thread_id,
-                update_id=712,
+                update_id=713,
                 callback_action="cancel_back",
                 callback_revision=revised.draft_revision,
                 callback_confirmation_id=cancel.destructive_confirmation_id,
@@ -175,9 +195,10 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
             confirmed = await service.handle_message_result(
                 "Подтверждаю",
                 thread_id,
-                update_id=713,
+                update_id=714,
                 callback_action="confirm",
                 callback_revision=revised.draft_revision,
+                callback_confirmation_id=back.summary_session_id,
             )
             assert confirmed.text == CONFIRMED_MESSAGE
 
@@ -202,7 +223,7 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
             assert after_failed_send.values["confirmed_order"] == first_confirmed
 
             assert (
-                await service.handle_message("Подтверждаю", thread_id, update_id=713)
+                await service.handle_message("Подтверждаю", thread_id, update_id=714)
                 == CONFIRMED_MESSAGE
             )
             replayed = await graph.aget_state(
@@ -216,7 +237,7 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
             restarted_service = AgentService(restarted_graph, persistence_required=True)
             assert (
                 await restarted_service.handle_message(
-                    "Подтверждаю", thread_id, update_id=714
+                    "Подтверждаю", thread_id, update_id=715
                 )
                 == CONFIRMED_MESSAGE
             )
@@ -226,32 +247,44 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
             assert after_restart.values["confirmed_order"] == first_confirmed
 
             assert "Новый заказ начат" in await restarted_service.handle_message(
-                "Новый заказ", thread_id, update_id=715
+                "Новый заказ", thread_id, update_id=716
             )
             assert "Добавлено" in await restarted_service.handle_message(
-                "добавь тестовое блюдо", thread_id, update_id=716
+                "добавь тестовое блюдо", thread_id, update_id=717
             )
             await restarted_service.handle_message(
-                "давай оформим", thread_id, update_id=717
+                "давай оформим", thread_id, update_id=718
             )
             await restarted_service.handle_message(
-                "Петр Тестов", thread_id, update_id=718
+                "Петр Тестов", thread_id, update_id=719
             )
             await restarted_service.handle_message(
-                "+34600000002", thread_id, update_id=719
+                "+34600000002", thread_id, update_id=720
             )
             await restarted_service.handle_message(
-                "Calle Sintética 20", thread_id, update_id=720
+                "Calle Sintética 20", thread_id, update_id=721
             )
-            await restarted_service.handle_message(
-                "как можно скорее", thread_id, update_id=721
+            second_selected_time = await restarted_service.handle_message_result(
+                "как можно скорее", thread_id, update_id=722
+            )
+            second_summary = await restarted_service.handle_message_result(
+                "Подтвердить время",
+                thread_id,
+                update_id=723,
+                callback_action="confirm_time",
+                callback_revision=second_selected_time.draft_revision,
+                callback_confirmation_id=second_selected_time.checkout_session_id,
             )
             assert (
-                await restarted_service.handle_message(
-                    "Подтверждаю", thread_id, update_id=722
+                await restarted_service.handle_message_result(
+                    "Подтверждаю",
+                    thread_id,
+                    update_id=724,
+                    callback_action="confirm",
+                    callback_revision=second_summary.draft_revision,
+                    callback_confirmation_id=second_summary.summary_session_id,
                 )
-                == CONFIRMED_MESSAGE
-            )
+            ).text == CONFIRMED_MESSAGE
             second_state = await restarted_graph.aget_state(
                 {"configurable": {"thread_id": thread_id}}
             )
@@ -269,15 +302,14 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
     finally:
         async with sessions() as session:
             await session.execute(delete(MenuItem).where(MenuItem.id == item_id))
-            if previous_setting is None:
-                await session.execute(
-                    delete(RestaurantSetting).where(
-                        RestaurantSetting.key == DELIVERY_FEE_KEY
+            await session.execute(
+                delete(RestaurantSetting).where(
+                    RestaurantSetting.key.in_(
+                        set(seeded_settings) - set(previous_settings)
                     )
                 )
-            else:
-                await session.merge(
-                    RestaurantSetting(key=DELIVERY_FEE_KEY, value=previous_setting)
-                )
+            )
+            for key, value in previous_settings.items():
+                await session.merge(RestaurantSetting(key=key, value=value))
             await session.commit()
         await engine.dispose()

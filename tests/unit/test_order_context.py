@@ -1479,13 +1479,22 @@ async def test_checkout_pii_is_not_forwarded_after_cancel_or_written_to_logs(
             callback_revision=result.draft_revision,
             callback_confirmation_id=result.checkout_session_id,
         )
+        confirmed = await service.handle_message_result(
+            "Да, отменить оформление",
+            "pii-isolation",
+            update_id=5,
+            callback_action="confirm_cancel_checkout",
+            callback_revision=cancelled.draft_revision,
+            callback_confirmation_id=cancelled.destructive_confirmation_id,
+        )
         await service.handle_message_result(
             "Синтетический неизвестный запрос",
             "pii-isolation",
-            update_id=5,
+            update_id=6,
         )
 
-    assert cancelled.text == "Оформление отменено. Корзина сохранена."
+    assert "Введённые контакты будут удалены" in cancelled.text
+    assert confirmed.text == "Оформление отменено. Корзина сохранена."
     assert len(captured) == 1
     assert captured[0][0] == "Синтетический неизвестный запрос"
     for private_value in private_values:

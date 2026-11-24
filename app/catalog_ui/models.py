@@ -26,9 +26,12 @@ class CatalogActionKind(StrEnum):
     PREVIOUS_PAGE = "previous_page"
     INCREMENT = "increment"
     DECREMENT = "decrement"
+    DISH_NOOP = "dish_noop"
     QUANTITY_NOOP = "quantity_noop"
     REMOVE = "remove"
+    CLEAR_CART = "clear_cart"
     CHECKOUT = "checkout"
+    CANCEL_CHECKOUT = "cancel_checkout"
 
 
 class CatalogAction(UiModel):

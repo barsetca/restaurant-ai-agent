@@ -2,7 +2,7 @@
 
 **Дата подготовки:** 2026-11-19  
 **Назначение:** передача согласованного UX и архитектурного замысла M5.2 в новый чат ChatGPT / Codex.  
-**Статус документа:** design handoff, **не** отчет о реализации и **не** разрешение начинать все перечисленные задачи.  
+**Статус документа:** исторический design handoff; M5.2-A4 принят владельцем 2026-11-24. Остальные future increments не разрешены автоматически.
 **Основа:** актуальные проектные документы и `024_M5_2_A1_confirmation_fix_snapshot(1).zip`, плюс решения владельца, согласованные в диалоге.  
 **Приоритет:** явные решения владельца → `docs/DECISIONS.md` → `docs/ORIGINAL_REQUIREMENTS.md` → архитектурные документы → этот design handoff. При расхождении с фактическим кодом выявить и зафиксировать расхождение, не подменять молча.
 
@@ -13,6 +13,12 @@ M5.2 делает Telegram-заказ контекстно понятным и �
 **Важное разграничение:** M5.2-A1 уже реализована; M5.2-A2 (контекст и семантика) и последующие UI-инкременты здесь **спроектированы**, но в приложенном snapshot не реализованы. M5 остается IN PROGRESS до необходимой приемки. M6 (business orders и Calendar), M7 (Sheets Menu/Settings sync), production outbox, distributed locking — вне M5.2. Нельзя сообщать пользователю, что заказ передан ресторану, пока не реализована соответствующая M6 persistence.
 
 **Superseding implementation note (ADR-024, 2026-11-19):** A2.3 deterministic checkout boundary реализована. Во всех `collecting_*` contact stages ordinary text является только значением ожидаемого поля; FAQ, embeddings, contextual LLM, semantic continuation и text navigation там запрещены. Старые строки ниже про FAQ/каталог во время contact collection являются историческим дизайном будущего checkout suspension и не описывают текущую реализацию. Для выхода используется callback «Отменить оформление», который сохраняет cart и очищает unconfirmed contacts/quote/session.
+
+**A4 implementation note (ADR-030–032, accepted 2026-11-24):** явные session-bound «Меню», «Корзина» и «Задать вопрос» безопасно приостанавливают checkout; только после «Задать вопрос» ordinary text попадает в FAQ. Resume возвращает к missing field/exact edit stage. Summary Variant B реализован independent session ID; старые кнопки S1 не действуют после S2 даже при неизменном `draft_revision`. Полный кнопочный date/time picker, `/start`/restart recovery, три отдельные отмены и direct catalog/cart Resume реализованы; owner LIVE acceptance завершена.
+
+**Final UX note (ADR-033, accepted 2026-11-24):** owner LIVE подтвердил все 11 финальных UX-требований. Реализация включает root cart/count, последовательные cart item blocks, FAQ-only typing lifecycle, единый русский date/time copy, stale-summary recovery с fresh quote/session, cancel checkout на текущих catalog/cart screens, post-cancel navigation и клиентские no-slot messages. Summary actions не показываются под recovery warning без актуального состава. A4 ACCEPTED; A5/M6/M7 не разрешены без отдельного задания.
+
+**Final LIVE regression note (ADR-033 correction, accepted 2026-11-24):** snapshot 070 зафиксировал UX-17/UX-22 FAIL и UX-26; после correction и controlled recreate owner подтвердил UX-17/22/26 PASS. Root cart имеет разрешённый `CATEGORIES → CART` transition. Stale summary Confirm/Edit/Cancel до graph dispatch сверяются с current checkpoint под existing lock: exact current summary сохраняет business action, mismatch преобразуется только во внутренний `recover_stale_summary`; Telegram не принимает этот internal action извне. Recovery повторно валидирует cart, contacts, slot и quote и создаёт новую session. Initial time screen использует единый текст «Выберите дату и время доставки:» и кнопки «Как можно скорее»/«Дата и время».
 
 ## 2. Подтвержденный baseline реализации
 
@@ -129,7 +135,7 @@ Python проверяет outcome, текущую stage, action allowlist, bound
 
 **Текущая A2.3 boundary:** initial/edit contact collection полностью детерминирован. Один раз перед первым полем показывается уведомление о сборе контактов и возможности редактирования. На каждой contact stage доступна session-bound кнопка «Отменить оформление»; она сохраняет cart, очищает contacts/quote/checkout session и возвращает `idle`. Следующие пункты про уход в FAQ/каталог относятся к будущим A3/A4 `checkout_suspended`, не к текущей реализации.
 
-- Сбор `name → phone → address → requested_at` остается последовательным для недостающих полей; `requested_at=None` означает ASAP, точный ввод времени в существующем формате `ДД.ММ.ГГГГ ЧЧ:ММ`, Europe/Madrid.
+- Сбор `name → phone → address → requested_at` остается последовательным. По ADR-031 ASAP и точный ввод `ДД.ММ.ГГГГ ЧЧ:ММ` приводят к concrete timezone-aware slot из PostgreSQL schedule и отдельной стадии подтверждения времени. `None` допускается только при чтении legacy checkpoint/snapshot и не может перейти в новую summary без выбора concrete slot.
 - При уходе в каталог/корзину/FAQ сохранить уже введенные поля и ожидаемый шаг. Возврат продолжает с первого недостающего поля, а не запускает checkout заново.
 - Изменение одного поля не стирает другие. Изменение cart/contact/time инвалидирует quote и требует нового итога.
 - Информационный вопрос сам по себе не меняет `order_stage` и `draft_revision`.
