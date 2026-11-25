@@ -147,3 +147,99 @@ Suspended checkout получает прямой Resume на текущем cata
 Cart keyboard строится последовательными блоками `dish title → −/quantity/+ → remove`; title и quantity — inert callbacks, mutation продолжает использовать stable dish UUID и existing token/message/revision guards. Root categories всегда содержит cart с суммой quantities. Suspended catalog/cart показывают Resume/Continue и отдельную cancel-checkout operation; успешная отмена очищает contacts/session, сохраняет cart и создаёт новую одноразовую post-cancel navigation authority.
 
 FAQ typing feedback не хранится в checkpoint: task-local hook запускает один asynchronous `sendChatAction(typing)` task только после фактического входа graph в FAQ node, сразу отправляет action и обновляет его примерно раз в четыре секунды. Telegram error не меняет основной FAQ result; task обязательно отменяется и awaited после delivery, graph error или cancellation. Catalog/cart/checkout deterministic routes hook не вызывают. DB schema, MCP contracts, schedule, M6/M7 scope не меняются.
+
+## ADR-034 — Optional dish images: approved design, implementation deferred
+
+**Дата:** 2026-11-24. **Статус:** owner design D01–D11 recorded; **DESIGN REVIEW COMPLETED / OWNER DECISIONS REQUIRED; NOT IMPLEMENTED; NOT TESTED; NOT OWNER ACCEPTED.** A5 допускает optional фото только в `DISH_DETAIL`. Proposed data shape — nullable `menu_items.image_path: String(255)` with a relative logical reference such as `dishes/bruschetta.jpg`; no image table, binary, URL or absolute path. The field is exposed only by `DishDetail` / `get_dish`; summary, browse, cart and LLM/RAG contracts must not expand.
+
+Renderer remains pure: it may carry only the logical optional reference; filesystem and Telegram work belong to a small backend resolver/delivery adapter. Resolver is fail-closed to text fallback: only JPEG/PNG, relative `dishes/<ASCII-name>.(jpg|jpeg|png)`, read-only configured root, no traversal/URL/symlink escape, regular readable file, <=5 MiB, matching signature/decode, <=4096 side and <=16,000,000 pixels. It must not resize, convert or retain bytes/handles in a checkpoint. Local assets remain outside Git and Docker image; proposed mount is `./static:/app/static:ro`, with `MENU_MEDIA_ROOT=/app/static` in Compose.
+
+Text/photo type changes use existing two-phase state discipline: persist pending, deliver the new message, persist ack/new authoritative message ID, then best-effort delete the previous authoritative catalog message or remove only its inline markup. Cleanup failure never rolls back the new acknowledged UI; token/message/revision validation makes old callbacks stale independently. Same-photo quantity changes edit caption/markup without re-upload; any missing/invalid media or caption too long uses the complete text card. No `file_id` cache, vision, content-to-LLM flow or M5 business-rule change is permitted.
+
+A separate idempotent DEV-only image-path seed may update exactly the 15 owned UUID5 menu rows and no other fields, after all target paths validate; it must have an explicit deployment-safe production guard. A5.0 found two owner choices before implementation: reconciliation of D05 with the existing 4096-character text render ceiling, and the authoritative production environment signal for the seed guard. Full design, matrices, risks and LIVE plan: `history/073_M5_2_A5_0_technical_design_review_report.md`.
+
+## ADR-035 — A5 media implementation and D12–D14 overrides
+
+**Дата:** 2026-11-24. **Статус:** IMPLEMENTED / AUTOMATED UNIT VERIFICATION PASSED / OWNER LIVE ACCEPTANCE REQUIRED. D12 сохраняет existing renderer policy и 4096-character text ceiling без нового A5 truncation; photo caption считается по rendered HTML text и при >1024 используется полный existing text result. D13 supersedes предложенную ADR-034 многоуровневую seed protection: отдельный manual `scripts.seed_dish_images.py` требует exact явно установленный `APP_ENV=development`, проверяет все 15 stable UUID до mutation и одной transaction меняет только `image_path`; дополнительные flags, acknowledgement variable, advisory lock и startup hook запрещены. Этот guard не доказывает target `DATABASE_URL`, остаточный operator risk принят владельцем. D14 фиксирует 13 lowercase JPEG paths и два PNG (`panna_cotta_berries.png`, `espresso.png`).
+
+Migration `0003` добавляет nullable `menu_items.image_path VARCHAR(255)`. Только `DishDetail/get_dish` расширен; summaries и LLM/RAG boundaries не меняются. Linux resolver открывает root, `dishes` и file через directory descriptors/no-follow, проверяет regular file, bounded 5 MiB read, Pillow format/decode/dimensions/pixels и выполняется через `asyncio.to_thread`. Delivery сохраняет pending→Telegram→actual-result ack; text↔photo cleanup начинается только после ack, same-photo использует caption edit, different-photo — media edit. Bytes, absolute paths и Telegram objects не сохраняются. A5 не считается ACCEPTED до отдельной A5.3 owner LIVE iteration.
+
+## ADR-036 — A5.2-R1 media corrections and verification (D15/D16)
+
+**Дата:** 2026-11-24. **Статус:** CORRECTIONS IMPLEMENTED / AUTOMATED VERIFICATION PASSED / OWNER LIVE ACCEPTANCE REQUIRED. QA-07–QA-12 приняты как локальные corrections без расширения A5. Resolver добавляет `O_NONBLOCK`; same-photo caption edit определяется до resolver и использует только acknowledged kind/path/message ID. Состояние локального файла после успешной Telegram delivery не влияет на caption edit, но любой новый upload заново проходит полную validation.
+
+Text fallback после Telegram `BadRequest` разрешён только для минимального media-specific allowlist; missing edit target допускает одну recovery delivery с повторной validation, unknown rejection не вызывает fallback/resend, ambiguous transport outcome не получает ack/cleanup. Cleanup остаётся after durable ack и best effort. D15 оставляет подготовку одной эталонной и остальных 14 реальных фотографий отдельной работой; D16 требует report/snapshot 075. A5.3 и ACCEPTED не входят в это решение.
+
+## ADR-037 — LIVE corrections: D17, D18 и D19
+
+**Дата:** 2026-11-25. **Статус:** принято владельцем; D19 реализовано, повторная OWNER LIVE acceptance ожидается.
+
+- **D17 — cart lifetime.** Подтверждение данных в M5.2 создаёт только immutable checkpoint snapshot и не размещает заказ. Корзина сохраняется после confirmation и при будущей placement error. Очистка разрешена только после фактического успешного placement в M6. Текущий M5.2 код уже соответствует; новая очистка не добавляется.
+- **D18 — FEATURE-01 My Orders / Order History.** Просмотр текущих/прошлых заказов, статуса, состава, суммы, repeat и status-aware cancel заносятся в backlog перспективного развития. FEATURE-01 не входит в M6/M7 и в текущей итерации не реализуется.
+- **D19 — hybrid dialog/catalog.** LLM/contextual extractor может определить `dish_info` и public dish label, но authoritative UUID/availability/details всегда получаются через existing read-only menu/MCP path. Явное «покажи/открой [карточку] <блюда>» запускает existing catalog recovery прямо в `DISH_DETAIL`: pending checkpoint, renderer/media resolver, Telegram delivery, ack, cleanup и callback authority не дублируются. Корзина/revision не меняются. Информационный `dish_info` сохраняет текстовый ответ и добавляет existing HOME card с переходами в меню/корзину. Неоднозначный/отсутствующий/недоступный dish не открывает actionable card. MCP contracts, callback encoding и schema не меняются.
+
+## ADR-038 — R2 pre-LIVE corrections and MVP availability scope
+
+**Дата:** 2026-11-25. **Статус:** D20/D21 implemented; D22 OWNER LIVE REQUIRED.
+
+D20 restores `dev-menu-011` / duck UUID `b4ff81ab-64ae-5e4b-8d9f-2c0b977eaafe` to `available=False`; its `dishes/duck_leg_orange.jpg` image reference remains. D21 replaces only the random hexadecimal test fixture marker: every UUID hex nibble is encoded as `a`–`p`, retaining uniqueness while preventing any digit sequence from entering the unchanged production privacy gate. D22 requires owner Telegram pagination verification at category page size 10 and dish page size 5 with owner-approved temporary fixtures. D23/D25/D26/D27 become deferred approved requirements of FEATURE-02. D24 and the required future design-pass part of D28 are **SUPERSEDED BY D29**. D29 fixes initial MVP semantics: available dishes are visible/orderable; unavailable and archived dishes are hidden; no schema, MCP, filtering, renderer, cart, checkout or delivery change is permitted.
+
+**FEATURE-02 — Advanced Dish Availability Management:** BACKLOG / APPROVED PRODUCT REQUIREMENTS / TECHNICAL DESIGN DEFERRED. Future requirements include visible `🔴` temporary-unavailable information cards, available-first ordering and pagination, explanatory text, information queries, unavailable cart warning/decrement/remove, increment/checkout blocking and backend revalidation. Future design must choose either `is_active`+`available` or AVAILABLE/TEMPORARILY_UNAVAILABLE/ARCHIVED and cover schema, contracts, catalog, agent, UI, cart, checkout, placement, Sheets and M6/M7 compatibility. FEATURE-01 remains backlog.
+
+## ADR-039 — D32/D33/D34: confirmed snapshots и DEV-only thread reset
+
+**Дата:** 2026-11-25. **Статус:** D32/D33 реализованы и автоматически проверены; owner reset ещё не выполнен; M5.2-A5 NOT ACCEPTED.
+
+- **D32.** До M6 сохраняется текущий лимит пяти confirmed snapshots на thread. Production checkout semantics, автоматическое удаление и limit не меняются.
+- **D33.** Разрешён только ручной DEV-only reset одного exact HMAC-derived Telegram thread. `scripts/reset_test_thread.py` требует exact `APP_ENV=development`, format/confirmation equality и использует официальный `AsyncPostgresSaver.aprune(..., strategy="delete")`. Он атомарно удаляет все versions/blobs/writes выбранного thread, но не `conversation_state`, business tables или migrations. Backend/writers должны быть остановлены; `APP_ENV` и имя БД не доказывают безопасный target. Неопределённый outcome не retry-ится автоматически.
+- **D34.** Lifecycle/retention confirmed snapshots после фактического successful placement обязательно пересматривается в M6. DEV reset не является production retention solution; M6 здесь не реализуется.
+
+## ADR-040 — Fresh catalog business revision initialization
+
+**Дата:** 2026-11-25. **Статус:** IMPLEMENTED / AUTOMATED VERIFICATION PASSED / OWNER LIVE ACCEPTANCE REQUIRED — NOT ACCEPTED.
+
+UX-A5-13 вызван не reset: pristine checkpoint не имел `draft_revision`; catalog renderer записывал `None` в acknowledged mutation registry, а правильный stale guard отклонял такую кнопку. Text order mutation затем создавала integer revision и маскировала defect. Решение: только при полном отсутствии key первый catalog transition атомарно сохраняет canonical `draft_revision=0`; navigation не increment-ит revision, первая mutation переводит 0→1. Явный malformed/`None` не нормализуется и остаётся fail closed. Token/message/revision/replay/pending/ack/per-thread guards сохраняются. Stale rejection дополнен безопасным bounded reason code без callback/thread/chat identifiers и state content. DB schema, reset semantics, MCP и checkout contracts не меняются.
+
+## ADR-041 — R5 semantic dish actions, global navigation и suspended checkout isolation (D35–D52)
+
+**Дата:** 2026-11-25. **Статус:** OWNER APPROVED / IMPLEMENTED / AUTOMATED VERIFIED / OWNER LIVE ACCEPTANCE REQUIRED. D35–D39 расширяют единственный existing contextual extractor typed-полями `dish_info_mode` и optional `ingredient_query`; отдельный LLM pipeline не создаётся. `card` после authoritative menu resolution передаёт только server-owned UUID в existing `DISH_DETAIL` catalog runtime. Price, ingredients, allergens, availability и ingredient-presence форматируются deterministic backend из current `DishDetail`; отсутствие записи не превращается в гарантию безопасности. Contextual referent использует только checkpointed backend UUID. Invalid semantic shape, unknown/ambiguous/unavailable dish и MCP failure не выполняют mutation.
+
+D40–D45 вводят persistent Telegram `ReplyKeyboardMarkup` с exact text-командами `🍽 Меню`/`🛒 Корзина` и их вариантами без emoji. Клавиатура прикрепляется к ответу только когда у сообщения нет required inline keyboard; отдельные навигационные сообщения после AI-ответа запрещены. Existing inline catalog/checkout actions сохраняются. Confirmed state показывает revision-bound inline «Новый заказ» только при количестве snapshots меньше пяти; достижение D32 limit скрывает действие и объясняет ограничение. D17 cart lifetime, отсутствие M6 placement и FEATURE-01 backlog сохраняются.
+
+D46–D52 supersede часть ADR-024/ADR-030, которая трактовала любой ordinary text contact-stage как значение поля и разрешала FAQ только через отдельный FAQ mode. При `checkout_suspended=true` никакой ordinary text не вызывает contact capture независимо от сохранённого initial/edit stage. Contact-like/PII-like input fail closed до extractor/embeddings; остальные safe semantic dish/FAQ/cart actions разрешены, но не меняют stage/contacts и не resume checkout. Resume остаётся только explicit session-bound action. Exact global commands имеют приоритет перед active contact capture, выполняют ACTIVE → SUSPENDED и сохраняют return stage/data. Логический переход создаёт одно notification; дальнейшая suspended navigation его не повторяет, а resume + новый переход создаёт новое. Telegram exactly-once при ambiguous external outcome не обещается. DB schema, MCP contracts, delivery calculator, callback envelope, HMAC mapping и checkpoint compatibility не меняются.
+
+## ADR-042 — R5.1 routing hardening limits
+
+**Дата:** 2026-11-25. **Статус:** IMPLEMENTED / PARTIALLY AUTOMATED VERIFIED / OWNER DECISION REQUIRED.** Это не новое OWNER APPROVED product decision.
+
+QA-28 удаляет semantic restaurant-keyword/typo allowlist из privacy boundary. При suspended checkout local guard одинаков для всех initial/edit stages и blocks detectable phone, email, token, date/time, conventional title-cased full name, address with number and address with a structural street marker before extractor or FAQ embeddings. Legacy `checkout_suspend_mode="faq"` retains only recognisable FAQ fast-path; all other messages use the shared typed semantic route. This preserves FAQ interleaving without a FAQ-only conversation mode.
+
+`global_keyboard_offered` is optional JSON-safe checkpoint metadata. A successful catalog-only or inline-path offer records only that server attempted delivery; it makes no claim about Telegram client visibility and does not change business revision. It permits a best-effort single restoration message for pre-R5 threads that otherwise receive only inline catalog delivery.
+
+Residual conflict is explicit: a bare name/unmarked address and a dish label can have the same local shape. R5.1 does not send ambiguous text to an external PII classifier and does not add restaurant keywords to distinguish it. Therefore it cannot claim perfect PII detection; owner must choose either conservative false-positive blocking or a separately approved privacy/product policy before QA-29 can be closed.
+
+## ADR-043 — R5.2 MVP privacy policy and completion priority (D53–D60)
+
+**Дата:** 2026-11-25. **Статус:** OWNER APPROVED / IMPLEMENTED / FINAL OWNER LIVE REQUIRED.**
+
+D53 divides the boundary: persisted checkout/confirmed data never enter semantic context; active contact collection remains deterministic; free AI text receives only local detectable-PII minimisation. D54 blocks recognised phone, email, characteristic address, conventional full name and existing sensitive patterns before extractor/embeddings and never echoes them. D55 explicitly accepts the residual risk of arbitrary unstructured PII with no local signal; it is not a blocker and does not justify an external classifier or broad dialog blocking.
+
+D56 requires normal restaurant requests, including numeric quantities, to reach semantic handling. Address recognition therefore requires a structural marker rather than merely any digit. D57 makes the one logical suspension notice explain menu/question use and explicit resume before contact entry. D58 removes legacy broad FAQ question routing: suspension mode is not a meaning classifier; the common typed extractor owns FAQ/dish/cart routing. D59 forbids new PII/NLP services and dependencies. D60 prioritises stable MVP completion: substantial speculative hardening is documented as deferred risk unless it is a confirmed integrity, unauthorised-mutation, persisted-contact-leak or critical checkout defect.
+
+`global_keyboard_offered` retains best-effort semantics. Failed Telegram delivery does not persist it; failed marker persistence after delivery may cause a later repeated offer but must not abort catalog navigation or mutate business revision. Exactly-once external keyboard visibility is not claimed.
+
+## ADR-044 — R5.3 final targeted corrections
+
+**Дата:** 2026-11-26. **Статус:** IMPLEMENTED / TARGETED OWNER LIVE REQUIRED.**
+
+UX-A5-04: prompt clarification, not a new parser or keyword classifier, makes a directed request to show a specifically named dish select typed `dish_info_mode=card`; authoritative menu resolution remains the only source of the dish UUID and search/list/fact paths retain their existing distinctions. UX-A5-16: suspended cart mutations retain `checkout_return_stage` as their `order_stage`; quote/revision invalidation remains unchanged. Consequently a current navigation-token-authorised resume/cancel remains available after mutation, while wrong navigation token, truly invalid stage and stale callbacks stay fail-closed. D17, D32, D53–D60 and no-placement M5 semantics are unchanged.
+
+**Сохранённый backlog FEATURE-02 (не реализован в R5):** temporarily unavailable dishes должны быть видимы с `🔴` и объяснением, available-first ordering и общей pagination; archived/deleted скрыты; unavailable detail/photo, price, ingredients, allergens, status, navigation и explicit semantic viewing/questions доступны без quantity-increase controls; order attempt объясняет недоступность, recommendations используют только available. Категория с temporary unavailable остаётся, без active assortment скрывается. Уже находящаяся в cart unavailable line сохраняется с warning, допускает decrement/remove, запрещает increment и блокирует checkout до исправления; refresh учитывает восстановленную availability. Backend независимо revalidate-ит availability и обеспечивает race safety при detail, add, checkout и фактическом placement. Технический выбор `is_active` + `available` против enum, а также schema/MCP/Sheets/stale-cart/M6/M7 changes требуют отдельного owner design; текущая D29 policy по-прежнему скрывает unavailable/deleted.
+
+## ADR-045 / D61 — Final acceptance M5.2-A5 and closure of M5
+
+**Дата:** 2026-11-26. **Статус:** APPROVED BY OWNER.
+
+Владелец подтвердил D61 без замечаний: принять M5.2-A5 на основании реализации R5.3, snapshot 086, автоматической регрессии и targeted OWNER LIVE acceptance; завершить milestone M5; закрыть UX-A5-16 как `CLOSED / OWNER LIVE VERIFIED`; принять UX-A5-04 как `PARTIALLY FIXED / ACCEPTED MVP LIMITATION / LOW`; сохранить остальные согласованные замечания и технические риски в backlog. Дополнительные функциональные исправления M5, повторная полная automated regression и повторная Telegram LIVE regression не требуются без объективной необходимости.
+
+Финальная граница M5 не меняется: подтверждение сохраняет checkpoint `confirmed_order`, но не создаёт `orders`, `order_items` или `calendar_jobs` и не является фактическим размещением заказа. Остаются обязательными для будущей работы checkpoint retention/pruning, multi-instance locking, остаточный риск неоднозначного free-text PII, неоднозначная доставка/видимость Telegram keyboard и непроверенная в R5.3 Qdrant integration. Следующий этап — только проектирование M6; новых архитектурных или продуктовых решений для M6 этим решением не принимается.

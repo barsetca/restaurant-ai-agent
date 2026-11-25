@@ -1,6 +1,7 @@
 import asyncio
+import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import pytest
@@ -10,10 +11,15 @@ from telegram.error import TimedOut
 from app.agent.graph import build_agent_graph
 from app.agent.service import AgentService
 from app.bot.catalog_runtime import _mutate_cart, run_catalog_update
+from app.bot.catalog_delivery import (
+    CatalogDeliveryOutcome,
+    CatalogDeliveryResult,
+)
 from app.catalog_ui.callbacks import encode_callback
 from app.catalog_ui.models import (
     CatalogAction,
     CatalogActionKind,
+    CatalogMessageKind,
     CatalogScreen,
     CatalogUiState,
 )
@@ -24,14 +30,19 @@ from app.catalog_ui.rendering import (
     render_screen,
 )
 from app.menu.contracts import (
+    BrowseMenuItem,
+    BrowseMenuResult,
     CartInspection,
     CartLine,
     CartQuote,
     CategoryList,
     CategorySummary,
     DishDetail,
+    DishSummary,
     InspectedCartItem,
+    MenuSearchResult,
 )
+from app.orders.contracts import ActionOutcome
 from app.orders.dialog import OrderDialog
 
 DISH_ID = UUID("11111111-1111-1111-1111-111111111111")
@@ -98,6 +109,37 @@ class FakeMenu:
             categories=[
                 CategorySummary(id="soups", name="Супы", available_dish_count=1)
             ]
+        )
+
+    async def search_menu(self, query=None, category=None, dietary_tags=None):
+        del query, category, dietary_tags
+        return MenuSearchResult(
+            items=[
+                DishSummary(
+                    dish_id=DISH_ID,
+                    name="Суп",
+                    category="Супы",
+                    dietary_tags=[],
+                    price_minor=1000,
+                    currency="EUR",
+                )
+            ]
+        )
+
+    async def browse_menu(self, category, offset=0, limit=5):
+        return BrowseMenuResult(
+            category=category,
+            items=[
+                BrowseMenuItem(
+                    dish_id=DISH_ID,
+                    name="Суп",
+                    price_minor=1000,
+                    currency="EUR",
+                )
+            ][offset : offset + limit],
+            offset=offset,
+            limit=limit,
+            has_more=False,
         )
 
     async def get_dish(self, dish_id):
@@ -212,6 +254,380 @@ def payload_for(state: CatalogUiState, kind: CatalogActionKind) -> str:
 def runtime():
     graph = build_agent_graph(None, checkpointer=InMemorySaver())
     return graph, AgentService(graph, persistence_required=True)
+
+
+async def test_fresh_thread_first_catalog_mutation_works_without_text_warmup() -> None:
+    graph, service = runtime()
+    thread_id = "fresh-thread-without-checkpoint"
+    config = {"configurable": {"thread_id": thread_id}}
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id=thread_id,
+            update_id=1,
+            recovery=True,
+        )
+        == "delivered"
+    )
+    assert (await graph.aget_state(config)).values["draft_revision"] == 0
+    for update_id, action_kind in enumerate(
+        (
+            CatalogActionKind.OPEN_CATEGORIES,
+            CatalogActionKind.OPEN_CATEGORY,
+            CatalogActionKind.OPEN_DISH,
+        ),
+        start=2,
+    ):
+        ui = CatalogUiState.from_checkpoint(
+            (await graph.aget_state(config)).values["catalog_ui"]
+        )
+        assert (
+            await run_catalog_update(
+                service=service,
+                menu_factory=FakeMenu,
+                bot=bot,
+                chat_id=1,
+                conversation_id=thread_id,
+                update_id=update_id,
+                payload=payload_for(ui, action_kind),
+                callback_message_id=42,
+            )
+            == "delivered"
+        )
+        assert (await graph.aget_state(config)).values["draft_revision"] == 0
+
+    detail = CatalogUiState.from_checkpoint(
+        (await graph.aget_state(config)).values["catalog_ui"]
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id=thread_id,
+            update_id=5,
+            payload=payload_for(detail, CatalogActionKind.INCREMENT),
+            callback_message_id=42,
+        )
+        == "delivered"
+    )
+    values = (await graph.aget_state(config)).values
+    assert values["cart"] == [{"dish_id": str(DISH_ID), "quantity": 1}]
+    assert values["draft_revision"] == 1
+
+
+async def test_first_mutation_after_service_restart_uses_persisted_initial_revision() -> (
+    None
+):
+    graph, service = runtime()
+    thread_id = "fresh-restart-before-first-mutation"
+    config = {"configurable": {"thread_id": thread_id}}
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id=thread_id,
+            update_id=1,
+            recovery=True,
+            recovery_screen=CatalogScreen.DISH_DETAIL,
+            recovery_dish_id=DISH_ID,
+        )
+        == "delivered"
+    )
+    ui = CatalogUiState.from_checkpoint(
+        (await graph.aget_state(config)).values["catalog_ui"]
+    )
+    restarted = AgentService(graph, persistence_required=True)
+    assert (
+        await run_catalog_update(
+            service=restarted,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id=thread_id,
+            update_id=2,
+            payload=payload_for(ui, CatalogActionKind.INCREMENT),
+            callback_message_id=42,
+        )
+        == "delivered"
+    )
+    assert (await graph.aget_state(config)).values["cart"] == [
+        {"dish_id": str(DISH_ID), "quantity": 1}
+    ]
+
+
+async def test_text_and_button_mutations_share_one_fresh_cart_state() -> None:
+    class AddExtractor:
+        async def extract(self, message, context):
+            del message, context
+            return ActionOutcome(action="add", items=[{"name": "Суп", "quantity": 1}])
+
+    order = OrderDialog(FakeMenu, object(), AddExtractor())
+    graph = build_agent_graph(None, checkpointer=InMemorySaver(), order_dialog=order)
+    service = AgentService(graph, persistence_required=True)
+    thread_id = "fresh-alternating-mutations"
+    config = {"configurable": {"thread_id": thread_id}}
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id=thread_id,
+            update_id=1,
+            recovery=True,
+            recovery_screen=CatalogScreen.DISH_DETAIL,
+            recovery_dish_id=DISH_ID,
+        )
+        == "delivered"
+    )
+    ui = CatalogUiState.from_checkpoint(
+        (await graph.aget_state(config)).values["catalog_ui"]
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id=thread_id,
+            update_id=2,
+            payload=payload_for(ui, CatalogActionKind.INCREMENT),
+            callback_message_id=42,
+        )
+        == "delivered"
+    )
+    await service.handle_message_result("Добавь ещё одну порцию супа", thread_id, 3)
+    assert (await graph.aget_state(config)).values["cart"] == [
+        {"dish_id": str(DISH_ID), "quantity": 2}
+    ]
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id=thread_id,
+            update_id=4,
+            recovery=True,
+            recovery_screen=CatalogScreen.DISH_DETAIL,
+            recovery_dish_id=DISH_ID,
+        )
+        == "delivered"
+    )
+    refreshed = CatalogUiState.from_checkpoint(
+        (await graph.aget_state(config)).values["catalog_ui"]
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id=thread_id,
+            update_id=5,
+            payload=payload_for(refreshed, CatalogActionKind.DECREMENT),
+            callback_message_id=42,
+        )
+        == "delivered"
+    )
+    assert (await graph.aget_state(config)).values["cart"] == [
+        {"dish_id": str(DISH_ID), "quantity": 1}
+    ]
+
+
+async def test_fresh_thread_plus_plus_minus_minus_reaches_empty_cart() -> None:
+    graph, service = runtime()
+    thread_id = "fresh-sequence-thread"
+    config = {"configurable": {"thread_id": thread_id}}
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id=thread_id,
+            update_id=1,
+            recovery=True,
+            recovery_screen=CatalogScreen.DISH_DETAIL,
+            recovery_dish_id=DISH_ID,
+        )
+        == "delivered"
+    )
+    expected = (1, 2, 1, 0)
+    for update_id, (kind, quantity) in enumerate(
+        zip(
+            (
+                CatalogActionKind.INCREMENT,
+                CatalogActionKind.INCREMENT,
+                CatalogActionKind.DECREMENT,
+                CatalogActionKind.DECREMENT,
+            ),
+            expected,
+            strict=True,
+        ),
+        start=2,
+    ):
+        ui = CatalogUiState.from_checkpoint(
+            (await graph.aget_state(config)).values["catalog_ui"]
+        )
+        assert (
+            await run_catalog_update(
+                service=service,
+                menu_factory=FakeMenu,
+                bot=bot,
+                chat_id=1,
+                conversation_id=thread_id,
+                update_id=update_id,
+                payload=payload_for(ui, kind),
+                callback_message_id=42,
+            )
+            == "delivered"
+        )
+        cart = (await graph.aget_state(config)).values.get("cart", [])
+        assert sum(item["quantity"] for item in cart) == quantity
+
+
+@pytest.mark.parametrize(
+    ("media_name", "expected_kind"),
+    [
+        ("dishes/fresh.jpg", CatalogMessageKind.PHOTO),
+        ("dishes/fresh.png", CatalogMessageKind.PHOTO),
+        (None, CatalogMessageKind.TEXT),
+        ("dishes/missing.jpg", CatalogMessageKind.TEXT),
+    ],
+)
+async def test_fresh_detail_media_variants_allow_first_mutation(
+    media_name: str | None,
+    expected_kind: CatalogMessageKind,
+) -> None:
+    class MediaMenu(FakeMenu):
+        async def get_dish(self, dish_id):
+            detail = await super().get_dish(dish_id)
+            return detail.model_copy(update={"image_path": media_name})
+
+    graph, service = runtime()
+    thread_id = f"fresh-media-{expected_kind.value}-{media_name}"
+    config = {"configurable": {"thread_id": thread_id}}
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+        send_photo=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+        edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+        edit_message_caption=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+    )
+    resolved = (
+        SimpleNamespace(reference=media_name, content=b"synthetic-image")
+        if expected_kind is CatalogMessageKind.PHOTO
+        else None
+    )
+    with patch(
+        "app.bot.catalog_delivery.resolve_catalog_media",
+        new=AsyncMock(return_value=resolved),
+    ):
+        assert (
+            await run_catalog_update(
+                service=service,
+                menu_factory=MediaMenu,
+                bot=bot,
+                chat_id=1,
+                conversation_id=thread_id,
+                update_id=1,
+                recovery=True,
+                recovery_screen=CatalogScreen.DISH_DETAIL,
+                recovery_dish_id=DISH_ID,
+            )
+            == "delivered"
+        )
+    values = (await graph.aget_state(config)).values
+    ui = CatalogUiState.from_checkpoint(values["catalog_ui"])
+    assert values["draft_revision"] == 0
+    assert ui.active_message_kind is expected_kind
+    mutation = next(
+        action
+        for action in ui.active_actions
+        if action.kind is CatalogActionKind.INCREMENT
+    )
+    assert mutation.draft_revision == 0
+    with patch(
+        "app.bot.catalog_delivery.resolve_catalog_media",
+        new=AsyncMock(return_value=resolved),
+    ):
+        assert (
+            await run_catalog_update(
+                service=service,
+                menu_factory=MediaMenu,
+                bot=bot,
+                chat_id=1,
+                conversation_id=thread_id,
+                update_id=2,
+                payload=payload_for(ui, CatalogActionKind.INCREMENT),
+                callback_message_id=42,
+            )
+            == "delivered"
+        )
+    assert (await graph.aget_state(config)).values["cart"] == [
+        {"dish_id": str(DISH_ID), "quantity": 1}
+    ]
+
+
+async def test_stale_reason_is_bounded_and_contains_no_identifiers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    graph, service = runtime()
+    thread_id = "telegram:v1:" + "f" * 64
+    config = {"configurable": {"thread_id": thread_id}}
+    active = active_detail(revision=3, message_id=42)
+    await graph.aupdate_state(
+        config,
+        {"catalog_ui": active.to_checkpoint(), "draft_revision": 3, "cart": []},
+    )
+    caplog.set_level(logging.INFO, logger="app.bot.catalog_runtime")
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=SimpleNamespace(),
+            chat_id=999999999,
+            conversation_id=thread_id,
+            update_id=1,
+            payload=payload_for(active, CatalogActionKind.INCREMENT),
+            callback_message_id=41,
+        )
+        == "stale"
+    )
+    reason_records = [
+        record
+        for record in caplog.records
+        if getattr(record, "operation", None) == "catalog_stale_reason"
+    ]
+    assert [getattr(record, "stale_reason", None) for record in reason_records] == [
+        "active_message_mismatch"
+    ]
+    assert thread_id not in caplog.text
+    assert "999999999" not in caplog.text
 
 
 async def test_recovery_prepare_ack_and_duplicate_delivery_protection() -> None:
@@ -392,6 +808,268 @@ async def test_checkpoint_failures_bound_telegram_delivery() -> None:
     assert ui.pending_render is not None and ui.active_token is None
 
 
+async def test_replacement_cleanup_runs_after_durable_ack() -> None:
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "cleanup-order"}}
+    await graph.aupdate_state(
+        config,
+        {"catalog_ui": active_detail(message_id=42).to_checkpoint(), "cart": []},
+    )
+    events: list[str] = []
+    original_ack = service.acknowledge_catalog_unlocked
+
+    async def tracked_ack(*args, **kwargs):
+        events.append("ack")
+        return await original_ack(*args, **kwargs)
+
+    async def tracked_delete(**kwargs):
+        assert kwargs["message_id"] == 42
+        events.append("delete")
+
+    service.acknowledge_catalog_unlocked = AsyncMock(side_effect=tracked_ack)
+    bot = SimpleNamespace(
+        delete_message=AsyncMock(side_effect=tracked_delete),
+        edit_message_reply_markup=AsyncMock(),
+    )
+    delivered = CatalogDeliveryResult(
+        CatalogDeliveryOutcome.SUCCESS,
+        message_id=99,
+        operation="send_photo",
+        message_kind=CatalogMessageKind.PHOTO,
+        media_path="dishes/dish.jpg",
+        replaced_message=True,
+    )
+    with patch(
+        "app.bot.catalog_runtime.deliver_catalog_screen",
+        new=AsyncMock(return_value=delivered),
+    ):
+        assert (
+            await run_catalog_update(
+                service=service,
+                menu_factory=FakeMenu,
+                bot=bot,
+                chat_id=1,
+                conversation_id="cleanup-order",
+                update_id=32,
+                recovery=True,
+            )
+            == "delivered"
+        )
+    assert events == ["ack", "delete"]
+    bot.edit_message_reply_markup.assert_not_awaited()
+    ui = CatalogUiState.from_checkpoint(
+        (await graph.aget_state(config)).values["catalog_ui"]
+    )
+    assert (
+        ui.active_message_id,
+        ui.active_message_kind.value,
+        ui.active_media_path,
+    ) == (
+        99,
+        "photo",
+        "dishes/dish.jpg",
+    )
+
+
+async def test_cleanup_is_skipped_for_failed_delivery_and_ack_failure() -> None:
+    for suffix, delivery in (
+        ("failure", CatalogDeliveryResult(CatalogDeliveryOutcome.DEFINITIVE_REJECTION)),
+        ("ambiguous", CatalogDeliveryResult(CatalogDeliveryOutcome.UNKNOWN)),
+    ):
+        graph, service = runtime()
+        await graph.aupdate_state(
+            {"configurable": {"thread_id": f"cleanup-{suffix}"}},
+            {"catalog_ui": active_detail(message_id=42).to_checkpoint(), "cart": []},
+        )
+        bot = SimpleNamespace(
+            delete_message=AsyncMock(), edit_message_reply_markup=AsyncMock()
+        )
+        with patch(
+            "app.bot.catalog_runtime.deliver_catalog_screen",
+            new=AsyncMock(return_value=delivery),
+        ):
+            assert (
+                await run_catalog_update(
+                    service=service,
+                    menu_factory=FakeMenu,
+                    bot=bot,
+                    chat_id=1,
+                    conversation_id=f"cleanup-{suffix}",
+                    update_id=33,
+                    recovery=True,
+                )
+                == "unknown"
+            )
+        bot.delete_message.assert_not_awaited()
+        bot.edit_message_reply_markup.assert_not_awaited()
+
+    graph, service = runtime()
+    await graph.aupdate_state(
+        {"configurable": {"thread_id": "cleanup-ack-failure"}},
+        {"catalog_ui": active_detail(message_id=42).to_checkpoint(), "cart": []},
+    )
+    service.acknowledge_catalog_unlocked = AsyncMock(side_effect=RuntimeError("ack"))
+    bot = SimpleNamespace(
+        delete_message=AsyncMock(), edit_message_reply_markup=AsyncMock()
+    )
+    delivered = CatalogDeliveryResult(
+        CatalogDeliveryOutcome.SUCCESS,
+        message_id=99,
+        operation="send",
+        replaced_message=True,
+    )
+    with patch(
+        "app.bot.catalog_runtime.deliver_catalog_screen",
+        new=AsyncMock(return_value=delivered),
+    ):
+        with pytest.raises(RuntimeError, match="ack"):
+            await run_catalog_update(
+                service=service,
+                menu_factory=FakeMenu,
+                bot=bot,
+                chat_id=1,
+                conversation_id="cleanup-ack-failure",
+                update_id=34,
+                recovery=True,
+            )
+    bot.delete_message.assert_not_awaited()
+    bot.edit_message_reply_markup.assert_not_awaited()
+
+
+async def test_delete_failure_removes_markup_and_does_not_rollback_ack() -> None:
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "cleanup-delete-failure"}}
+    await graph.aupdate_state(
+        config,
+        {"catalog_ui": active_detail(message_id=42).to_checkpoint(), "cart": []},
+    )
+    bot = SimpleNamespace(
+        delete_message=AsyncMock(side_effect=RuntimeError("delete")),
+        edit_message_reply_markup=AsyncMock(side_effect=RuntimeError("markup")),
+    )
+    delivered = CatalogDeliveryResult(
+        CatalogDeliveryOutcome.SUCCESS,
+        message_id=99,
+        operation="send",
+        replaced_message=True,
+    )
+    with patch(
+        "app.bot.catalog_runtime.deliver_catalog_screen",
+        new=AsyncMock(return_value=delivered),
+    ):
+        assert (
+            await run_catalog_update(
+                service=service,
+                menu_factory=FakeMenu,
+                bot=bot,
+                chat_id=1,
+                conversation_id="cleanup-delete-failure",
+                update_id=35,
+                recovery=True,
+            )
+            == "delivered"
+        )
+    bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=42)
+    bot.edit_message_reply_markup.assert_awaited_once_with(
+        chat_id=1, message_id=42, reply_markup=None
+    )
+    ui = CatalogUiState.from_checkpoint(
+        (await graph.aget_state(config)).values["catalog_ui"]
+    )
+    assert ui.active_message_id == 99
+
+
+@pytest.mark.parametrize(("old_message_id", "new_message_id"), [(42, 42), (None, 99)])
+async def test_cleanup_skips_same_or_absent_old_message(
+    old_message_id: int | None, new_message_id: int
+) -> None:
+    graph, service = runtime()
+    thread_id = f"cleanup-skip-{old_message_id}"
+    state = active_detail(message_id=old_message_id or 42)
+    if old_message_id is None:
+        state = state.model_copy(update={"active_message_id": None})
+    await graph.aupdate_state(
+        {"configurable": {"thread_id": thread_id}},
+        {"catalog_ui": state.to_checkpoint(), "cart": []},
+    )
+    bot = SimpleNamespace(
+        delete_message=AsyncMock(), edit_message_reply_markup=AsyncMock()
+    )
+    delivered = CatalogDeliveryResult(
+        CatalogDeliveryOutcome.SUCCESS,
+        message_id=new_message_id,
+        operation="send",
+        replaced_message=True,
+    )
+    with patch(
+        "app.bot.catalog_runtime.deliver_catalog_screen",
+        new=AsyncMock(return_value=delivered),
+    ):
+        assert (
+            await run_catalog_update(
+                service=service,
+                menu_factory=FakeMenu,
+                bot=bot,
+                chat_id=1,
+                conversation_id=thread_id,
+                update_id=36,
+                recovery=True,
+            )
+            == "delivered"
+        )
+    bot.delete_message.assert_not_awaited()
+    bot.edit_message_reply_markup.assert_not_awaited()
+
+
+async def test_photo_to_text_cleanup_targets_only_previous_catalog_photo() -> None:
+    graph, service = runtime()
+    thread_id = "cleanup-photo-to-text"
+    state = active_detail(message_id=42).model_copy(
+        update={
+            "active_message_kind": CatalogMessageKind.PHOTO,
+            "active_media_path": "dishes/old.jpg",
+        }
+    )
+    await graph.aupdate_state(
+        {"configurable": {"thread_id": thread_id}},
+        {"catalog_ui": state.to_checkpoint(), "cart": []},
+    )
+    bot = SimpleNamespace(
+        delete_message=AsyncMock(), edit_message_reply_markup=AsyncMock()
+    )
+    delivered = CatalogDeliveryResult(
+        CatalogDeliveryOutcome.SUCCESS,
+        message_id=99,
+        operation="send",
+        message_kind=CatalogMessageKind.TEXT,
+        replaced_message=True,
+    )
+    with patch(
+        "app.bot.catalog_runtime.deliver_catalog_screen",
+        new=AsyncMock(return_value=delivered),
+    ):
+        assert (
+            await run_catalog_update(
+                service=service,
+                menu_factory=FakeMenu,
+                bot=bot,
+                chat_id=1,
+                conversation_id=thread_id,
+                update_id=37,
+                recovery=True,
+            )
+            == "delivered"
+        )
+    bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=42)
+    ui = CatalogUiState.from_checkpoint(
+        (await graph.aget_state({"configurable": {"thread_id": thread_id}})).values[
+            "catalog_ui"
+        ]
+    )
+    assert ui.active_message_kind is CatalogMessageKind.TEXT
+    assert ui.active_media_path is None
+
+
 async def test_increment_is_atomic_replayed_and_revision_bound() -> None:
     class TrackingMenu(FakeMenu):
         sessions = 0
@@ -548,6 +1226,48 @@ async def test_quantity_button_is_revision_bound_noop_without_delivery_or_mutati
     assert values["cart"] == [{"dish_id": str(DISH_ID), "quantity": 2}]
     assert values["draft_revision"] == 7
     bot.edit_message_text.assert_not_awaited()
+
+
+async def test_text_recovery_opens_detail_through_catalog_authority() -> None:
+    graph, service = runtime()
+    config = {"configurable": {"thread_id": "text-detail-recovery"}}
+    await graph.aupdate_state(
+        config,
+        {
+            "cart": [{"dish_id": str(DISH_ID), "quantity": 2}],
+            "draft_revision": 7,
+            "order_stage": "idle",
+        },
+    )
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=77)),
+        edit_message_text=AsyncMock(),
+    )
+
+    assert (
+        await run_catalog_update(
+            service=service,
+            menu_factory=FakeMenu,
+            bot=bot,
+            chat_id=1,
+            conversation_id="text-detail-recovery",
+            update_id=None,
+            recovery=True,
+            recovery_screen=CatalogScreen.DISH_DETAIL,
+            recovery_dish_id=DISH_ID,
+        )
+        == "delivered"
+    )
+
+    values = (await graph.aget_state(config)).values
+    ui = CatalogUiState.from_checkpoint(values["catalog_ui"])
+    assert ui.active_screen is CatalogScreen.DISH_DETAIL
+    assert ui.selected_dish_id == str(DISH_ID)
+    assert ui.category_id == "Супы"
+    assert ui.active_message_id == 77
+    assert values["cart"] == [{"dish_id": str(DISH_ID), "quantity": 2}]
+    assert values["draft_revision"] == 7
+    bot.send_message.assert_awaited_once()
 
 
 async def test_decrement_one_removes_line_and_preserves_contacts() -> None:

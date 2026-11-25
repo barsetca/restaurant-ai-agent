@@ -1,9 +1,10 @@
 import logging
 from time import perf_counter
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
-from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
+from telegram import Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -19,9 +20,9 @@ from app.bot.handlers import (
     _response_markup,
     _telegram_identity,
     catalog_callback_handler,
-    menu_message_handler,
     order_callback_handler,
     safe_send_reply,
+    global_navigation_markup,
     telegram_error_handler,
     text_message_handler,
 )
@@ -55,9 +56,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     identity = (
         _telegram_identity(update, context) if hasattr(context, "application") else None
     )
-    menu_markup = ReplyKeyboardMarkup(
-        [[KeyboardButton("Меню")]], resize_keyboard=True, is_persistent=True
-    )
+    menu_markup = global_navigation_markup()
     if identity is None:
         await safe_send_reply(
             update.message,
@@ -91,6 +90,7 @@ def build_telegram_application(
     thread_id_hmac_secret: str | None = None,
     thread_id_hmac_key_id: str = "v1",
     catalog_menu_factory: Callable[[], Any] | None = None,
+    menu_media_root: Path | None = None,
 ) -> Application:
     event_hooks = {
         "request": [_telegram_request_started],
@@ -113,6 +113,7 @@ def build_telegram_application(
         application.bot_data["thread_id_hmac_secret"] = thread_id_hmac_secret
         application.bot_data["thread_id_hmac_key_id"] = thread_id_hmac_key_id
         application.bot_data["catalog_menu_factory"] = catalog_menu_factory
+        application.bot_data["menu_media_root"] = menu_media_root
         application.add_handler(
             CallbackQueryHandler(
                 order_callback_handler,
@@ -121,9 +122,6 @@ def build_telegram_application(
         )
         application.add_handler(
             CallbackQueryHandler(catalog_callback_handler, pattern=r"^cat:")
-        )
-        application.add_handler(
-            MessageHandler(filters.Regex(r"^Меню$"), menu_message_handler)
         )
         application.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_handler)

@@ -7,9 +7,16 @@ from hashlib import sha256
 from hmac import new as new_hmac
 from time import perf_counter
 from typing import Any
+from uuid import UUID
 
 import httpx
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 
@@ -72,6 +79,7 @@ _EXTERNAL_ORDER_CALLBACK_ACTIONS = {
     "resume_checkout",
     "open_summary",
     "confirm_new_order",
+    "start_new_order",
     "confirm_clear",
     "keep_current_order",
     "clarify_view_cart",
@@ -135,9 +143,23 @@ def _button(
     return InlineKeyboardButton(text, callback_data=callback_data)
 
 
+def global_navigation_markup() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton("🍽 Меню"), KeyboardButton("🛒 Корзина")]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
 def _response_markup(result: AgentResponse) -> InlineKeyboardMarkup | None:
     revision = result.draft_revision
     if revision is None:
+        return None
+    if result.order_stage == "confirmed":
+        if result.can_start_new_order:
+            return InlineKeyboardMarkup(
+                [[_button("Новый заказ", "start_new_order", revision)]]
+            )
         return None
     if result.stale_summary_navigation_id is not None:
         recovery_id = result.stale_summary_navigation_id
@@ -565,7 +587,7 @@ async def safe_send_reply(
     target: Any,
     text: str,
     *,
-    reply_markup: InlineKeyboardMarkup | None = None,
+    reply_markup: InlineKeyboardMarkup | ReplyKeyboardMarkup | None = None,
     parse_mode: str | None = None,
     operation: str,
 ) -> bool:
@@ -641,6 +663,7 @@ async def _serialized_agent_delivery(
     callback_action: str | None = None,
     callback_revision: int | None = None,
     callback_confirmation_id: str | None = None,
+    suppress_response: Any = None,
 ) -> AgentResponse:
     identity = _telegram_identity(update, context)
     if identity is None:
@@ -657,10 +680,13 @@ async def _serialized_agent_delivery(
     )
 
     async def deliver(result: AgentResponse) -> object:
+        if callable(suppress_response) and suppress_response(result):
+            return object()
+        contextual_markup = _response_markup(result)
         return await safe_send_reply(
             target,
             result.text,
-            reply_markup=_response_markup(result),
+            reply_markup=contextual_markup or global_navigation_markup(),
             parse_mode="HTML"
             if result.order_stage == "awaiting_confirmation"
             else None,
@@ -694,6 +720,15 @@ def conversation_id_for_update(
         chat_id = getattr(update.message, "chat_id", None)
     if chat_id is None:
         return None
+    return conversation_id_for_chat_id(chat_id, hmac_secret, key_id)
+
+
+def conversation_id_for_chat_id(
+    chat_id: int,
+    hmac_secret: str,
+    key_id: str = "v1",
+) -> str:
+    """Derive the production Telegram thread identity from one exact chat ID."""
     digest = new_hmac(
         hmac_secret.encode("utf-8"),
         f"telegram-chat:{chat_id}".encode("utf-8"),
@@ -748,9 +783,98 @@ async def text_message_handler(
 ) -> None:
     if update.message is None or update.message.text is None:
         return
-    await _serialized_agent_delivery(
-        update, context, update.message, update.message.text, operation="text_response"
+    message = update.message.text
+    command = _normalize_standalone_command(message)
+    if command in {"меню", "🍽 меню", "корзина", "🛒 корзина"}:
+        await global_navigation_message_handler(
+            update,
+            context,
+            screen=(
+                CatalogScreen.CART
+                if command in {"корзина", "🛒 корзина"}
+                else CatalogScreen.CATEGORIES
+            ),
+        )
+        return
+    result = await _serialized_agent_delivery(
+        update,
+        context,
+        update.message,
+        message,
+        operation="text_response",
+        suppress_response=lambda response: (
+            response.catalog_open_dish_id is not None and response.error_code is None
+        ),
     )
+    if result.catalog_open_dish_id is None or result.error_code is not None:
+        return
+    raw_dish_id = result.catalog_open_dish_id
+    try:
+        dish_id = UUID(raw_dish_id) if raw_dish_id is not None else None
+    except ValueError:
+        dish_id = None
+    if dish_id is None:
+        return
+    delivered = await _deliver_text_dish_followup(
+        update,
+        context,
+        dish_id=dish_id,
+    )
+    if not delivered:
+        await safe_send_reply(
+            update.message,
+            result.text,
+            operation="dish_card_fallback",
+        )
+
+
+def _normalize_standalone_command(message: str) -> str:
+    return " ".join(message.split()).casefold()
+
+
+async def _deliver_text_dish_followup(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    dish_id: UUID | None,
+) -> bool:
+    identity = _telegram_identity(update, context)
+    menu_factory = context.application.bot_data.get("catalog_menu_factory")
+    bot = getattr(context, "bot", None) or getattr(context.application, "bot", None)
+    chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
+    if (
+        identity is None
+        or not callable(menu_factory)
+        or bot is None
+        or not isinstance(chat_id, int)
+    ):
+        return False
+    service, conversation_id = identity
+    try:
+        outcome = await run_catalog_update(
+            service=service,
+            menu_factory=menu_factory,
+            bot=bot,
+            media_root=context.application.bot_data.get("menu_media_root"),
+            chat_id=chat_id,
+            conversation_id=conversation_id,
+            update_id=None,
+            recovery=True,
+            recovery_screen=(
+                CatalogScreen.DISH_DETAIL if dish_id is not None else CatalogScreen.HOME
+            ),
+            recovery_dish_id=dish_id,
+        )
+    except Exception as exc:
+        logger.error(
+            "Catalog text follow-up failed",
+            extra={
+                "exception_type": type(exc).__name__,
+                "operation": "catalog_text_followup",
+            },
+        )
+        return False
+    return outcome == "delivered"
 
 
 async def menu_message_handler(
@@ -770,11 +894,15 @@ async def menu_message_handler(
     ):
         return
     service, conversation_id = identity
+    await _offer_global_keyboard_before_catalog(
+        service, conversation_id, update.message
+    )
     try:
         await run_catalog_update(
             service=service,
             menu_factory=menu_factory,
             bot=bot,
+            media_root=context.application.bot_data.get("menu_media_root"),
             chat_id=chat_id,
             conversation_id=conversation_id,
             update_id=getattr(update, "update_id", None),
@@ -786,6 +914,96 @@ async def menu_message_handler(
             "Catalog update failed",
             extra={"exception_type": type(exc).__name__, "operation": "catalog_menu"},
         )
+
+
+async def global_navigation_message_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    screen: CatalogScreen,
+) -> None:
+    if update.message is None or update.message.text is None:
+        return
+    result = await _serialized_agent_delivery(
+        update,
+        context,
+        update.message,
+        update.message.text,
+        operation="global_navigation",
+        suppress_response=lambda response: not response.checkout_just_suspended,
+    )
+    if result.error_code is not None and not result.checkout_suspended:
+        return
+    identity = _telegram_identity(update, context)
+    menu_factory = context.application.bot_data.get("catalog_menu_factory")
+    bot = getattr(context, "bot", None) or getattr(context.application, "bot", None)
+    chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
+    if (
+        identity is None
+        or not callable(menu_factory)
+        or bot is None
+        or not isinstance(chat_id, int)
+    ):
+        return
+    service, conversation_id = identity
+    await _offer_global_keyboard_before_catalog(
+        service, conversation_id, update.message
+    )
+    try:
+        await run_catalog_update(
+            service=service,
+            menu_factory=menu_factory,
+            bot=bot,
+            media_root=context.application.bot_data.get("menu_media_root"),
+            chat_id=chat_id,
+            conversation_id=conversation_id,
+            update_id=None,
+            recovery=True,
+            recovery_screen=screen,
+        )
+    except Exception as exc:
+        logger.error(
+            "Global catalog navigation failed",
+            extra={
+                "exception_type": type(exc).__name__,
+                "operation": "global_navigation",
+            },
+        )
+
+
+async def _offer_global_keyboard_before_catalog(
+    service: AgentService, conversation_id: str, target: Any
+) -> None:
+    """Offer the reply keyboard once on catalog-only paths for legacy threads."""
+    try:
+        values = await service.checkpoint_values_unlocked(conversation_id)
+    except Exception as exc:
+        logger.warning(
+            "Global keyboard offer state unavailable",
+            extra={"exception_type": type(exc).__name__, "operation": "keyboard_offer"},
+        )
+        return
+    if values.get("global_keyboard_offered") is True:
+        return
+    delivered = await safe_send_reply(
+        target,
+        "Для быстрой навигации используйте кнопки «🍽 Меню» и «🛒 Корзина».",
+        reply_markup=global_navigation_markup(),
+        operation="keyboard_offer",
+    )
+    if delivered:
+        try:
+            await service.mark_global_keyboard_offered(conversation_id)
+        except Exception as exc:
+            # The keyboard has already been handed to Telegram.  Metadata is a
+            # best-effort hint and must not prevent the requested catalog path.
+            logger.warning(
+                "Global keyboard offer marker failed",
+                extra={
+                    "exception_type": type(exc).__name__,
+                    "operation": "keyboard_offer_marker",
+                },
+            )
 
 
 async def catalog_callback_handler(
@@ -829,6 +1047,7 @@ async def catalog_callback_handler(
     ):
         return
     service, conversation_id = identity
+    await _offer_global_keyboard_before_catalog(service, conversation_id, query.message)
 
     async def deliver_checkout(result: AgentResponse) -> object:
         return await safe_send_reply(
@@ -846,6 +1065,7 @@ async def catalog_callback_handler(
             service=service,
             menu_factory=menu_factory,
             bot=bot,
+            media_root=context.application.bot_data.get("menu_media_root"),
             chat_id=chat_id,
             conversation_id=conversation_id,
             update_id=getattr(update, "update_id", None),
@@ -928,6 +1148,7 @@ async def order_callback_handler(
         "time_picker_back": "Назад",
         "time_picker_cancel": "Назад",
         "confirm_new_order": "Начать новый заказ",
+        "start_new_order": "Новый заказ",
         "confirm_clear": "Очистить корзину",
         "keep_current_order": "Оставить текущий",
         "clarify_view_cart": "Показать корзину",
@@ -972,6 +1193,7 @@ async def order_callback_handler(
                 service=service,
                 menu_factory=menu_factory,
                 bot=bot,
+                media_root=context.application.bot_data.get("menu_media_root"),
                 chat_id=chat_id,
                 conversation_id=conversation_id,
                 update_id=None,
@@ -998,6 +1220,7 @@ async def order_callback_handler(
                 service=service,
                 menu_factory=menu_factory,
                 bot=bot,
+                media_root=context.application.bot_data.get("menu_media_root"),
                 chat_id=chat_id,
                 conversation_id=conversation_id,
                 update_id=None,

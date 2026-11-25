@@ -15,6 +15,11 @@ class CatalogScreen(StrEnum):
     CART = "cart"
 
 
+class CatalogMessageKind(StrEnum):
+    TEXT = "text"
+    PHOTO = "photo"
+
+
 class CatalogActionKind(StrEnum):
     OPEN_CATEGORIES = "open_categories"
     OPEN_CATEGORY = "open_category"
@@ -62,6 +67,7 @@ class RenderedScreen(UiModel):
     rows: list[list[RenderedButton]] = Field(default_factory=list, max_length=40)
     parse_mode: str = "HTML"
     checkout_available: bool | None = None
+    media_path: str | None = Field(default=None, max_length=255)
 
 
 class PendingRender(UiModel):
@@ -85,6 +91,8 @@ class CatalogUiState(UiModel):
     active_revision: int = Field(default=0, ge=0)
     active_actions: list[CatalogAction] = Field(default_factory=list, max_length=80)
     active_message_id: int | None = None
+    active_message_kind: CatalogMessageKind = CatalogMessageKind.TEXT
+    active_media_path: str | None = Field(default=None, max_length=255)
     active_navigation: NavigationContext | None = None
     active_cart_return: NavigationContext | None = None
     pending_render: PendingRender | None = None

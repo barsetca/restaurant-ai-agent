@@ -1,8 +1,32 @@
 # Restaurant AI Agent — M5.2 Design Handoff
 
+## Final closure status — 2026-11-26
+
+M5.2-A5 is **ACCEPTED / OWNER LIVE VERIFIED WITH APPROVED MVP LIMITATIONS** and M5 is **ACCEPTED / COMPLETED** by D61. R5.3 is the final functional baseline. This design handoff is retained for history; it does not authorize more M5 functional changes. The next milestone is M6, **NOT STARTED / READY FOR DESIGN**.
+
+The only accepted final semantic limitation is UX-A5-04 at Low severity: an incomplete request to view a named dish can return the authoritative single-item list rather than open the card. There is no claim of absolute semantic-classification stability. UX-A5-16 is closed after R5.3 targeted LIVE suspended-checkout controls PASS 26/26. Other deferred work remains FEATURE-01, FEATURE-02, UX-A5-01, UX-A5-15, UX-A5-18, checkpoint retention/pruning, multi-instance coordination, free-text PII ambiguity, Telegram delivery/keyboard ambiguity and unrun Qdrant integration.
+
+The M5 no-placement boundary remains mandatory for M6 design: confirmed checkpoint snapshots are not `orders`, and no M5 confirmation has created `orders`, `order_items`, or `calendar_jobs`. M6 planning must explicitly resolve only the open architecture/product questions already documented; do not infer a new decision from this closure.
+
 **Дата подготовки:** 2026-11-19  
 **Назначение:** передача согласованного UX и архитектурного замысла M5.2 в новый чат ChatGPT / Codex.  
+
+## R5 owner-approved override D35–D52 (2026-11-25)
+
+IMPLEMENTED / AUTOMATED VERIFIED / OWNER LIVE PENDING. Natural dish requests use the existing semantic extractor rather than Telegram regex classification. The typed result distinguishes opening the existing catalog card from direct questions about price, ingredients, allergens, availability or one ingredient; backend menu resolution and `DishDetail` remain authoritative. Ambiguity, absence, unavailability, MCP failure and invalid structured output fail safely without cart/checkout mutation.
+
+Persistent reply navigation contains `🍽 Меню` and `🛒 Корзина`; exact emoji/non-emoji commands are deterministic, case-insensitive and trim-normalized. Inline catalog/checkout keyboards remain. Confirmed state exposes a revision-bound «Новый заказ» only below the five-snapshot limit. D17, D32, D34 and no-placement M5 boundaries remain unchanged.
+
+ADR-024 and ADR-030 are superseded only where they conflict with D46–D51: while checkout is suspended, ordinary text is never captured as a contact value, but safe semantic/FAQ requests may be processed without resume. Potential contact/PII input is blocked before LLM/embeddings. Explicit resume is the sole resume path; cart changes remain allowed through existing deterministic runtime and invalidate stale summary. ACTIVE → SUSPENDED produces one logical notification; repeated suspended navigation does not. Legacy checkpoints remain readable and no new persistence format is required.
 **Статус документа:** исторический design handoff; M5.2-A4 принят владельцем 2026-11-24. Остальные future increments не разрешены автоматически.
+
+## R5.2 OWNER APPROVED D53–D60 (2026-11-25)
+
+Detected contact-like data is blocked locally before semantic extractor/FAQ embeddings; persisted contacts, checkpoint payloads and confirmed snapshots remain outside `OrderContext`. Text without detectable PII signal is allowed to the shared semantic classifier, including numeric dish requests. This intentionally accepts the MVP residual risk of unstructured ambiguous PII and does not introduce a new classifier/service. `checkout_suspend_mode` is compatibility/context metadata only: FAQ, card/property and cart semantics all use the normal extractor. The one suspension notice tells the user to resume before contact entry. R5.2 is ready only for final OWNER LIVE; M6/M7 remain out of scope.
+
+## R5.3 targeted correction handoff (2026-11-26)
+
+Owner R5.2 LIVE found two target defects only. A named-dish viewing verb must produce typed card intent, not a generic list; the prompt now states that generic semantic rule. A cart mutation while checkout is suspended must preserve the saved stage for explicit resume/cancel authority; the runtime now does so for single and batch plans while keeping revision/token guards. Next work is restricted to the two OWNER LIVE scenarios in report 086. UX-A5-15/01/18 and FEATURE-01/02 remain deferred.
 **Основа:** актуальные проектные документы и `024_M5_2_A1_confirmation_fix_snapshot(1).zip`, плюс решения владельца, согласованные в диалоге.  
 **Приоритет:** явные решения владельца → `docs/DECISIONS.md` → `docs/ORIGINAL_REQUIREMENTS.md` → архитектурные документы → этот design handoff. При расхождении с фактическим кодом выявить и зафиксировать расхождение, не подменять молча.
 
@@ -180,7 +204,11 @@ Python проверяет outcome, текущую stage, action allowlist, bound
 
 ## 10. Фотографии блюд
 
-**Согласованный минимальный дизайн:** optional `menu_items.image_path`, относительный путь вроде `dishes/bruschetta.webp`, локальная директория `static/dishes/` (путь/volume проверить с реальным Docker setup). Фотографии могут отсутствовать; карточка тогда текстовая.
+**Реализация A5.1/A5.2, 2026-11-24:** D01–D14 реализованы в application code; migration `0003`, secure local resolver, actual-result checkpoint ack и Telegram photo transitions добавлены. Automated unit suite PASS, но PostgreSQL verification без isolated URLs и Owner LIVE A5.3 ещё NOT RUN. Поэтому A5 — IMPLEMENTED / VERIFICATION INCOMPLETE / OWNER REVIEW REQUIRED, не ACCEPTED. D12 сохраняет existing 4096 text policy; D13 заменяет прежнюю многоуровневую seed proposal exact `APP_ENV=development` guard без дополнительных flags/lock; D14 — 13 JPEG и 2 PNG.
+
+**Superseded for A5 by owner D01–D11 / ADR-034 (2026-11-24):** только JPEG/PNG; WebP не входит в scope. A5.0 review completed, implementation/acceptance not started. See `history/073_M5_2_A5_0_technical_design_review_report.md`.
+
+**Согласованный минимальный дизайн (historical draft):** optional `menu_items.image_path`, относительный путь вроде `dishes/bruschetta.webp`, локальная директория `static/dishes/` (путь/volume проверить с реальным Docker setup). Фотографии могут отсутствовать; карточка тогда текстовая.
 
 - Путь должен быть относительным, без `..`, absolute paths, traversal и выхода за разрешенный media root; разрешенные расширения/типы валидировать.
 - Изображения хранятся вне Git; Docker volume/read-only mount и наличие файлов требуют отдельной проверки. Не переносить binary image в checkpoint или LLM prompt.
@@ -250,4 +278,24 @@ Python проверяет outcome, текущую stage, action allowlist, bound
 4. Выполнять только отдельно порученный инкремент; не начинать M6/M7, не менять production/dev data без разрешения.
 5. После задания обновить документацию и отчет по `CODEX_RULES.md`, безопасный snapshot при изменении проекта; commit/push только с явным разрешением.
 
-**Следующий planned increment:** A4 только после отдельного owner task. Этот handoff сам по себе не является implementation prompt.
+## M5.2-A5.2-R1 фактический handoff
+
+A5 media corrections и automated verification завершены, но A5 не ACCEPTED. Same-photo caption edit использует existing authoritative `active_message_kind`, `active_media_path` и message ID без resolver/file/Pillow/upload. При missing message выполняется fresh validation перед recovery upload; изменённый локальный файл не влияет на уже доставленное Telegram photo. PostgreSQL/migration/seed/checkpoint suites, cleanup fault injection и настоящий async worker path прошли. Owner LIVE A5-L01–A5-L12 не запускался.
+
+**Следующий planned increment:** только A5.3 после подготовки и проверки 15 реальных фото, отдельным owner task. Этот handoff сам по себе не является implementation prompt; M6/M7 не начинать.
+
+## M5.2-A5.3-R1 corrections handoff
+
+Owner LIVE дал 9 PASS, 2 PARTIAL PASS, 1 FAIL. R1 реализует D19 без нового callback/MCP contract: после authoritative `dish_info` explicit «покажи/открой» создаёт existing catalog recovery `DISH_DETAIL`; informational question сохраняет text и добавляет existing HOME card. Pending/ack/media/stale/replay/lock семантика переиспользуется. DEV seed теперь ожидает все 15 dishes available; working DB не изменялась. Page size: categories 10, dishes 5; isolated coverage доказывает less/equal/more, partial last page, forward/back, no duplicates, unavailable exclusion, detail/back, cart/suspended context и stale authority; defect не подтверждён. D17/D18/D19 — ADR-037. Только owner repeat LIVE может закрыть A5.
+
+## M5.2-A5.3-R2 pre-LIVE handoff
+
+D20 supersedes the R1 seed sentence: only `dev-menu-011` is unavailable in the 15-item permanent DEV seed, while its image mapping remains. D21 fixes the test-only random marker; privacy gate, schema, contracts and production behavior are unchanged. D22 requires owner LIVE pagination using owner-approved temporary fixtures; page sizes remain categories 10/dishes 5. D29 keeps advanced availability outside initial MVP. FEATURE-02 records approved future product requirements (visible marked temporary-unavailable info cards, ordering/pagination, cart warning/checkout block and backend revalidation), but its `is_active + available` versus status design is deferred. See report 078 for exact one-line owner SQL and fixture/live plans.
+
+## M5.2-A5.3-R4.1 DEV reset handoff
+
+D32 сохраняет limit 5. D33 реализует только manual DEV exact-thread full checkpoint reset official saver API; selective payload editing, production retention и Telegram handler запрещены. D34 переносит lifecycle confirmed snapshots после successful placement в M6. Automated verification прошла на отдельном PostgreSQL cluster, но QA-18 остаётся owner blocker: реальный reset и LIVE checkout не выполнялись. Следовать owner runbook в README/report 081; при `RESET_OUTCOME_UNKNOWN`/`VERIFICATION_FAILED` не retry, только status. Existing UX defects и acceptance остаток не входят в R4.1.
+
+## M5.2-A5-R4.2 fresh mutation handoff
+
+Owner успешно выполнил R4.1 reset, но UX-A5-13 LIVE FAIL заблокировал QA-18: первая catalog mutation stale до text add. Причина общая для reset/pristine thread — missing `draft_revision`, не `conversation_state`. R4.2 сохраняет 0 в первом catalog checkpoint, не increment-ит navigation и не ослабляет callback guards; explicit invalid revision fail closed. Structured stale reason не содержит token/thread/chat/cart/message. Automated reset/fresh/restart/media/replay/checkout coverage PASS. Следующий шаг — owner rebuild/recreate и ограниченный LIVE `menu → dish → +,+,− → cart → checkout`; UX-A5-13/QA-18 не закрывать автоматически, R-LIVE-11–13 пока blocked.

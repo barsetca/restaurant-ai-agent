@@ -3,10 +3,16 @@ from uuid import UUID
 
 import pytest
 
-from app.catalog_ui.callbacks import decode_callback, encode_callback, resolve_callback
+from app.catalog_ui.callbacks import (
+    decode_callback,
+    encode_callback,
+    resolve_callback,
+    resolve_callback_with_reason,
+)
 from app.catalog_ui.models import (
     CatalogAction,
     CatalogActionKind,
+    CatalogMessageKind,
     CatalogScreen,
     CatalogUiState,
 )
@@ -82,6 +88,8 @@ def test_default_legacy_and_checkpoint_round_trip() -> None:
     default = CatalogUiState.from_checkpoint(None)
     assert default.active_screen is CatalogScreen.HOME
     assert default.pending_render is None
+    assert default.active_message_kind is CatalogMessageKind.TEXT
+    assert default.active_media_path is None
     restored = CatalogUiState.from_checkpoint(default.to_checkpoint())
     assert restored == default
     assert CatalogUiState.from_checkpoint({"unknown": True}) == default
@@ -241,11 +249,14 @@ def test_render_detail_uses_only_provided_optional_facts() -> None:
         ingredients=[],
         allergens=[],
         available=True,
+        image_path="dishes/soup.jpg",
     )
     rendered = render_screen(state, RenderData(dish=dish))
     assert "Описание не указано" in rendered.text
     assert "Аллергены:" not in rendered.text
     assert "Особенности:" not in rendered.text
+    assert rendered.media_path == "dishes/soup.jpg"
+    assert render_screen(CatalogUiState(), RenderData()).media_path is None
 
 
 @pytest.mark.parametrize(
@@ -265,6 +276,7 @@ def test_render_cart_checkout_state(cart: CartInspection, available: bool) -> No
     assert "не окончательная стоимость" in rendered.text
     actions = [button.action.kind for row in rendered.rows for button in row]
     assert (CatalogActionKind.CHECKOUT in actions) is available
+    assert ("Оформление сейчас недоступно." in rendered.text) is (not available)
     if cart.items[0].missing:
         assert "missing" in rendered.text
 
@@ -519,6 +531,88 @@ def test_two_phase_registry_ack_and_stale_isolation() -> None:
     assert len(next_active.active_actions) <= 80
 
 
+def test_reset_invalidates_old_callbacks_even_if_registry_token_is_reused() -> None:
+    """Old buttons cannot mutate a fresh state, including a forced token collision."""
+    detail = DishDetail(
+        dish_id=DISH_ID,
+        name="Синтетическое блюдо",
+        category="Синтетическая категория",
+        dietary_tags=[],
+        price_minor=1000,
+        currency="EUR",
+        description="Описание",
+        ingredients=[],
+        allergens=[],
+        available=True,
+    )
+    old = CatalogUiState(
+        active_screen=CatalogScreen.DISH_DETAIL,
+        requested_screen=CatalogScreen.DISH_DETAIL,
+        selected_dish_id=str(DISH_ID),
+    )
+    old = acknowledge_render(
+        prepare_render(
+            old,
+            render_screen(old, RenderData(dish=detail)),
+            token="sameToken1",
+            draft_revision=7,
+        ),
+        token="sameToken1",
+        message_id=700,
+    )
+    index = next(
+        i
+        for i, action in enumerate(old.active_actions)
+        if action.kind is CatalogActionKind.INCREMENT
+    )
+    old_payload = encode_callback("sameToken1", index)
+
+    reset_state = CatalogUiState()
+    assert (
+        resolve_callback(reset_state, old_payload, message_id=700, draft_revision=7)
+        is None
+    )
+    home = acknowledge_render(
+        prepare_render(
+            reset_state,
+            render_screen(reset_state, RenderData()),
+            token="homeToken1",
+            draft_revision=0,
+        ),
+        token="homeToken1",
+        message_id=701,
+    )
+    assert resolve_callback(home, old_payload, message_id=700, draft_revision=7) is None
+
+    reopened = CatalogUiState(
+        active_screen=CatalogScreen.DISH_DETAIL,
+        requested_screen=CatalogScreen.DISH_DETAIL,
+        selected_dish_id=str(DISH_ID),
+    )
+    reopened = acknowledge_render(
+        prepare_render(
+            reopened,
+            render_screen(reopened, RenderData(dish=detail)),
+            token="sameToken1",
+            draft_revision=0,
+        ),
+        token="sameToken1",
+        message_id=702,
+    )
+    assert (
+        resolve_callback(reopened, old_payload, message_id=700, draft_revision=7)
+        is None
+    )
+    assert (
+        resolve_callback(reopened, old_payload, message_id=702, draft_revision=7)
+        is None
+    )
+    assert (
+        resolve_callback(reopened, old_payload, message_id=700, draft_revision=0)
+        is None
+    )
+
+
 def test_future_mutation_is_declarative_and_does_not_touch_cart() -> None:
     state = CatalogUiState(
         active_screen=CatalogScreen.DISH_DETAIL,
@@ -568,6 +662,57 @@ def test_future_mutation_is_declarative_and_does_not_touch_cart() -> None:
     assert (
         resolve_callback(active, payload, message_id=42, draft_revision=12) == mutation
     )
+
+
+def test_stale_reason_codes_preserve_token_message_and_revision_guards() -> None:
+    state = CatalogUiState(
+        active_screen=CatalogScreen.DISH_DETAIL,
+        requested_screen=CatalogScreen.DISH_DETAIL,
+        selected_dish_id=str(DISH_ID),
+    )
+    detail = DishDetail(
+        dish_id=DISH_ID,
+        name="Суп",
+        category="Супы",
+        dietary_tags=[],
+        price_minor=1000,
+        currency="EUR",
+        description="Описание",
+        ingredients=[],
+        allergens=[],
+        available=True,
+    )
+    active = acknowledge_render(
+        prepare_render(
+            state,
+            render_screen(state, RenderData(dish=detail)),
+            token="token001",
+            draft_revision=4,
+        ),
+        token="token001",
+        message_id=42,
+    )
+    index = next(
+        i
+        for i, action in enumerate(active.active_actions)
+        if action.kind is CatalogActionKind.INCREMENT
+    )
+    payload = encode_callback("token001", index)
+    cases = (
+        ("not-a-callback", 42, 4, "invalid_payload"),
+        (encode_callback("unknown01", index), 42, 4, "token_mismatch"),
+        (payload, 41, 4, "active_message_mismatch"),
+        (payload, 42, None, "business_revision_missing"),
+        (payload, 42, 3, "business_revision_mismatch"),
+    )
+    for candidate, message_id, revision, expected in cases:
+        action, reason = resolve_callback_with_reason(
+            active,
+            candidate,
+            message_id=message_id,
+            draft_revision=revision,
+        )
+        assert action is None and reason == expected
 
 
 @pytest.mark.parametrize("count", [0, 1, 10, 11, 38, 39, 100])

@@ -107,6 +107,7 @@ LlmAction = Literal[
     "browse_menu",
     "search_menu",
     "dish_info",
+    "referenced_dish_info",
     "add",
     "set_quantity",
     "decrement",
@@ -117,6 +118,15 @@ LlmAction = Literal[
     "cancel",
     "new_order",
     "previous_order",
+]
+DishInfoMode = Literal[
+    "full",
+    "card",
+    "price",
+    "ingredients",
+    "allergens",
+    "availability",
+    "ingredient_presence",
 ]
 
 CartMutationAction = Literal["add", "set_quantity", "decrement", "remove"]
@@ -217,12 +227,22 @@ class OrderIntentProposal(OrderContract):
     dietary_tags: list[str] = Field(default_factory=list, max_length=MAX_DIETARY_TAGS)
     confidence: Literal["high", "low"] = "high"
     clarification: str | None = Field(default=None, max_length=300)
+    dish_info_mode: DishInfoMode = "full"
+    ingredient_query: str | None = Field(default=None, max_length=100)
 
     @model_validator(mode="after")
     def validate_action_payload(self) -> "OrderIntentProposal":
         item_actions = {"dish_info", "add", "set_quantity", "decrement", "remove"}
         if self.action in item_actions and not self.items:
             raise ValueError("item action requires at least one item")
+        if self.action not in {"dish_info", "referenced_dish_info"} and (
+            self.dish_info_mode != "full" or self.ingredient_query is not None
+        ):
+            raise ValueError("dish information fields require dish_info action")
+        if self.dish_info_mode == "ingredient_presence" and not self.ingredient_query:
+            raise ValueError("ingredient_presence requires ingredient_query")
+        if self.dish_info_mode != "ingredient_presence" and self.ingredient_query:
+            raise ValueError("ingredient_query requires ingredient_presence mode")
         return self
 
 
@@ -297,6 +317,8 @@ class ActionOutcome(OrderContract):
     query: str | None = Field(default=None, max_length=200)
     category: str | None = Field(default=None, max_length=120)
     dietary_tags: list[str] = Field(default_factory=list, max_length=MAX_DIETARY_TAGS)
+    dish_info_mode: DishInfoMode = "full"
+    ingredient_query: str | None = Field(default=None, max_length=100)
 
     @field_validator("query", "category")
     @classmethod
@@ -328,6 +350,14 @@ class ActionOutcome(OrderContract):
         )
         if rule is not None:
             raise ValueError(_ACTION_VALIDATION_MESSAGES[rule])
+        if self.action not in {"dish_info", "referenced_dish_info"} and (
+            self.dish_info_mode != "full" or self.ingredient_query is not None
+        ):
+            raise ValueError("dish information fields require dish_info action")
+        if self.dish_info_mode == "ingredient_presence" and not self.ingredient_query:
+            raise ValueError("ingredient_presence requires ingredient_query")
+        if self.dish_info_mode != "ingredient_presence" and self.ingredient_query:
+            raise ValueError("ingredient_query requires ingredient_presence mode")
         return self
 
 
@@ -455,6 +485,29 @@ class ApiContextualIntentResult(OrderContract):
     reason: UnsupportedReason | None = Field(
         description="Reason for kind=unsupported; otherwise null."
     )
+    dish_info_mode: DishInfoMode = Field(
+        description=(
+            "For dish_info: card for an explicit request to see/open the dish; "
+            "otherwise the requested attribute or full for a general description. "
+            "For other actions use full."
+        )
+    )
+    ingredient_query: str | None = Field(
+        description=(
+            "Ingredient named by the user for dish_info ingredient_presence; "
+            "otherwise null."
+        )
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_dish_info_defaults(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        normalized = dict(value)
+        normalized.setdefault("dish_info_mode", "full")
+        normalized.setdefault("ingredient_query", None)
+        return normalized
 
 
 class CartStateItem(OrderContract):

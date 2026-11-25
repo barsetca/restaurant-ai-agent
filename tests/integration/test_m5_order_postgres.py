@@ -21,6 +21,13 @@ from app.orders.dialog import CONFIRMED_MESSAGE, OrderDialog
 from app.orders.settings import DELIVERY_FEE_KEY, OrderSettingsRepository
 from scripts.seed_settings import DEV_RESTAURANT_SETTINGS
 
+_HEX_TO_LETTERS = str.maketrans("0123456789abcdef", "abcdefghijklmnop")
+
+
+def _safe_synthetic_marker() -> str:
+    """Return a unique fixture marker that cannot resemble sensitive numeric data."""
+    return uuid4().hex.translate(_HEX_TO_LETTERS)
+
 
 def _database_url() -> str:
     url = os.getenv("TEST_MCP_DATABASE_URL", "")
@@ -63,7 +70,7 @@ async def test_m5_real_mcp_settings_checkpoint_and_replay_without_side_effects()
     engine = create_async_engine(database_url)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     item_id = uuid4()
-    marker = uuid4().hex
+    marker = _safe_synthetic_marker()
     thread_id = f"m5-test:{marker}"
     seeded_settings = {DELIVERY_FEE_KEY: "350", **DEV_RESTAURANT_SETTINGS}
     previous_settings: dict[str, str] = {}

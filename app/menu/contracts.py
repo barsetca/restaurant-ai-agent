@@ -99,6 +99,7 @@ class DishDetail(DishSummary):
     ingredients: list[str]
     allergens: list[str]
     available: bool
+    image_path: str | None = Field(default=None, max_length=255)
 
 
 class MenuSearchResult(MenuContract):

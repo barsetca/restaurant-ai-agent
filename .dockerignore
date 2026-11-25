@@ -1,5 +1,6 @@
 .git
 history
+static
 secrets
 .env
 .env.*

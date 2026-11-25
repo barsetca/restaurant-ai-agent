@@ -107,6 +107,7 @@ _CALLBACK_ACTIONS = {
     "open_summary": "open_summary",
     "recover_stale_summary": "recover_stale_summary",
     "confirm_new_order": "confirm_new_order",
+    "start_new_order": "new_order",
     "confirm_clear": "confirm_clear",
     "keep_current_order": "keep_current_order",
     "clarify_view_cart": "clarify_view_cart",
@@ -196,6 +197,7 @@ _CALLBACK_STAGES = {
     "open_summary": {"awaiting_confirmation"},
     "recover_stale_summary": {"awaiting_confirmation"},
     "confirm_new_order": {"awaiting_new_order_confirmation"},
+    "new_order": {"confirmed"},
     "confirm_clear": {"awaiting_clear_confirmation"},
     "keep_current_order": {
         "awaiting_new_order_confirmation",
@@ -340,6 +342,87 @@ def _format_dish(dish: DishDetail) -> str:
     return (
         f"{_display_name(dish.name)} — {_money(dish.price_minor)}\n"
         f"Состав: {ingredients}\nАллергены: {allergens}\nСтатус: {availability}."
+    )
+
+
+def _format_dish_answer(
+    dish: DishDetail,
+    mode: str,
+    ingredient_query: str | None = None,
+) -> str:
+    name = _display_name(dish.name)
+    if mode in {"full", "card"}:
+        return _format_dish(dish)
+    if mode == "price":
+        return f"{name} стоит {_money(dish.price_minor)}."
+    if mode == "ingredients":
+        if not dish.ingredients:
+            return f"Для блюда «{name}» состав не указан."
+        return f"В состав блюда «{name}» входят: {', '.join(dish.ingredients)}."
+    if mode == "allergens":
+        if not dish.allergens:
+            return f"Для блюда «{name}» данные об аллергенах не указаны."
+        return f"Указанные аллергены блюда «{name}»: {', '.join(dish.allergens)}."
+    if mode == "availability":
+        return f"{name} {'доступно для заказа' if dish.available else 'сейчас недоступно для заказа'}."
+    if mode == "ingredient_presence" and ingredient_query:
+        needle = " ".join(ingredient_query.casefold().split())
+        if not dish.ingredients:
+            return (
+                f"Для блюда «{name}» состав не указан, поэтому наличие "
+                f"ингредиента «{ingredient_query}» подтвердить нельзя."
+            )
+        present = any(needle in item.casefold() for item in dish.ingredients)
+        if present:
+            return f"Да, в указанном составе блюда «{name}» есть {ingredient_query}."
+        return (
+            f"В доступном составе блюда «{name}» ингредиент «{ingredient_query}» "
+            "не указан. Это не является гарантией его отсутствия; при аллергии "
+            "уточните информацию у ресторана."
+        )
+    return "Не удалось определить запрошенное свойство блюда."
+
+
+_ADDRESS_MARKER_PATTERN = re.compile(
+    r"(?i)\b(?:ул(?:ица|\.)?|пр(?:оспект|-т)?|переулок|наб(?:ережная)?|"
+    r"бульвар|шоссе|площадь|calle|avenida|av\.?|street|st\.?|road|rd\.?)\b"
+)
+_DATE_OR_TIME_PATTERN = re.compile(
+    r"\b(?:\d{1,2}[.:]\d{2}(?:\s|$)|\d{1,2}\.\d{1,2}\.\d{2,4}\b)"
+)
+
+
+def _looks_like_person_name(value: str) -> bool:
+    """Conservatively recognise a full name without treating dish wording as intent."""
+    valid = _validate_name(value)
+    if valid is None:
+        return False
+    parts = valid.split()
+    # A bare word (including a dish name) cannot be distinguished locally from a
+    # first name.  Only a conventional two-to-four-token, title-cased full name
+    # is blocked here; the remaining ambiguity is deliberately not sent to an
+    # external classifier as PII classification.
+    return 2 <= len(parts) <= 4 and all(part[0].isupper() for part in parts)
+
+
+def _suspended_contact_like(state: dict[str, Any], message: str) -> bool:
+    """Fail closed for detectable PII across every suspended checkout stage.
+
+    This is intentionally independent of the field expected before suspension:
+    a phone submitted while the address field is paused is still private.  It is
+    a data-shape guard, not a restaurant-intent keyword classifier.
+    """
+    del state
+    normalized = message.strip()
+    return (
+        contains_obvious_sensitive_data(normalized)
+        or _validate_phone(normalized) is not None
+        or _DATE_OR_TIME_PATTERN.search(normalized) is not None
+        or (
+            _validate_address(normalized) is not None
+            and _ADDRESS_MARKER_PATTERN.search(normalized) is not None
+        )
+        or _looks_like_person_name(normalized)
     )
 
 
@@ -647,9 +730,34 @@ class OrderDialog:
                 OrderIntentProposal(action="start").model_dump(mode="json"),
                 llm_called=False,
             )
-        if state.get("checkout_suspended") is True:
-            if state.get("checkout_suspend_mode") == "faq":
-                return classified("faq", None, llm_called=False)
+        global_action = {
+            "меню": "suspend_menu",
+            "🍽 меню": "suspend_menu",
+            "корзина": "suspend_cart",
+            "🛒 корзина": "suspend_cart",
+        }.get(_normalized_action_text(message))
+        if global_action is not None:
+            active_checkout = stage in (
+                _CONTACT_STAGES
+                | _TIME_CONFIRMATION_STAGES
+                | _TIME_PICKER_STAGES
+                | {"awaiting_confirmation", "awaiting_edit_choice", "editing_cart"}
+            )
+            action = (
+                global_action
+                if active_checkout or state.get("checkout_suspended") is True
+                else "browse_menu"
+                if global_action == "suspend_menu"
+                else "view_cart"
+            )
+            return classified(
+                "order",
+                OrderIntentProposal(action=action).model_dump(mode="json"),
+                llm_called=False,
+            )
+        if state.get("checkout_suspended") is True and _suspended_contact_like(
+            state, message
+        ):
             return classified(
                 "order",
                 OrderIntentProposal(
@@ -657,14 +765,17 @@ class OrderDialog:
                     confidence="low",
                     clarification=(
                         "Оформление приостановлено. Используйте кнопку "
-                        "«Вернуться к оформлению»."
+                        "«Вернуться к оформлению», прежде чем вводить данные доставки."
                     ),
                 ).model_dump(mode="json"),
                 llm_called=False,
             )
-        if stage in _CONTACT_STAGES:
+        if stage in _CONTACT_STAGES and state.get("checkout_suspended") is not True:
             return classified("order", None, llm_called=False)
-        if stage in _TIME_CONFIRMATION_STAGES | _TIME_PICKER_STAGES:
+        if (
+            stage in _TIME_CONFIRMATION_STAGES | _TIME_PICKER_STAGES
+            and state.get("checkout_suspended") is not True
+        ):
             return classified(
                 "order",
                 OrderIntentProposal(
@@ -674,7 +785,10 @@ class OrderDialog:
                 ).model_dump(mode="json"),
                 llm_called=False,
             )
-        if stage == "awaiting_confirmation":
+        if (
+            stage == "awaiting_confirmation"
+            and state.get("checkout_suspended") is not True
+        ):
             confirmation_action = _confirmation_text_intent(message)
             if confirmation_action is not None:
                 return classified(
@@ -782,7 +896,12 @@ class OrderDialog:
                     ).model_dump(mode="json"),
                     llm_called=False,
                 )
-            context = self._context_builder.build(_context_source(state))
+            context_source = _context_source(state)
+            if state.get("checkout_suspended") is True:
+                context_source = context_source.model_copy(
+                    update={"order_stage": "idle"}
+                )
+            context = self._context_builder.build(context_source)
             llm_called = (
                 self._intent_extractor is not None
                 and not contains_obvious_sensitive_data(message)
@@ -818,7 +937,12 @@ class OrderDialog:
             )
         if stage == "awaiting_disambiguation" and message.strip().isdigit():
             return classified("order", None, llm_called=False)
-        context = self._context_builder.build(_context_source(state))
+        context_source = _context_source(state)
+        if state.get("checkout_suspended") is True:
+            # Suspension is an execution boundary, not an LLM-visible contact stage.
+            # The projection exposes only the general allowlist and never contacts.
+            context_source = context_source.model_copy(update={"order_stage": "idle"})
+        context = self._context_builder.build(context_source)
         llm_called = (
             self._intent_extractor is not None
             and not contains_obvious_sensitive_data(message)
@@ -943,7 +1067,11 @@ class OrderDialog:
             "time_picker_back",
             "time_picker_cancel",
         }
-        if stage.startswith("collecting_") and proposal.action not in contact_guards:
+        if (
+            stage.startswith("collecting_")
+            and state.get("checkout_suspended") is not True
+            and proposal.action not in contact_guards
+        ):
             if plan is not None:
                 return {
                     "response": ("Сначала завершите ввод данных. Корзина не изменена."),
@@ -1043,7 +1171,7 @@ class OrderDialog:
         if action == "recover_stale_summary":
             return self._stale_summary_callback()
         if action == "referenced_dish_info":
-            return await self._show_referenced_dish(state)
+            return await self._show_referenced_dish(state, proposal)
         if action == "previous_order":
             result = self._show_previous_order(state)
             result.update(last_referenced_dish_id=None, last_referenced_dish_name=None)
@@ -1479,8 +1607,18 @@ class OrderDialog:
             "suspend_cart": "cart",
             "enter_faq": "faq",
         }[action]
+        if state.get("checkout_suspended") is True:
+            return {
+                "checkout_just_suspended": False,
+                "checkout_suspend_mode": mode,
+                "response": "Открываю меню."
+                if mode == "catalog"
+                else "Открываю корзину.",
+                "error_code": None,
+            }
         return {
             "checkout_suspended": True,
+            "checkout_just_suspended": True,
             "checkout_return_stage": state.get("order_stage", "idle"),
             "checkout_suspend_mode": mode,
             "checkout_navigation_id": token_urlsafe(9),
@@ -1492,9 +1630,9 @@ class OrderDialog:
                 else state.get("quote_snapshot")
             ),
             "response": (
-                "Оформление приостановлено. Задайте вопрос — можно отправить несколько сообщений."
-                if mode == "faq"
-                else "Оформление приостановлено. Введённые данные сохранены."
+                "Оформление заказа приостановлено. Введённые данные сохранены. "
+                "Вы можете продолжить просмотр меню или задать вопрос. Для ввода "
+                "контактных данных сначала продолжите оформление."
             ),
             "error_code": None,
         }
@@ -1891,7 +2029,9 @@ class OrderDialog:
         result["pending_clarification"] = None
         return result
 
-    async def _show_referenced_dish(self, state: dict[str, Any]) -> dict[str, Any]:
+    async def _show_referenced_dish(
+        self, state: dict[str, Any], proposal: OrderIntentProposal
+    ) -> dict[str, Any]:
         raw_id = state.get("last_referenced_dish_id")
         try:
             dish_id = UUID(raw_id) if isinstance(raw_id, str) else None
@@ -1908,10 +2048,21 @@ class OrderDialog:
             }
         async with self._menu_factory() as menu:
             dish = await menu.get_dish(dish_id)
+        if not dish.available:
+            return {
+                "response": f"{dish.name} сейчас недоступно.",
+                "error_code": "dish_unavailable",
+                "catalog_open_dish_id": None,
+            }
         return {
             "last_referenced_dish_id": str(dish.dish_id),
             "last_referenced_dish_name": _display_name(dish.name),
-            "response": _format_dish(dish),
+            "response": _format_dish_answer(
+                dish, proposal.dish_info_mode, proposal.ingredient_query
+            ),
+            "catalog_open_dish_id": (
+                str(dish.dish_id) if proposal.dish_info_mode == "card" else None
+            ),
             "error_code": None,
         }
 
@@ -2271,7 +2422,16 @@ class OrderDialog:
             return {
                 "last_referenced_dish_id": str(resolved[0][0].dish_id),
                 "last_referenced_dish_name": _display_name(resolved[0][0].name),
-                "response": _format_dish(resolved[0][0]),
+                "response": _format_dish_answer(
+                    resolved[0][0],
+                    proposal.dish_info_mode,
+                    proposal.ingredient_query,
+                ),
+                "catalog_open_dish_id": (
+                    str(resolved[0][0].dish_id)
+                    if proposal.dish_info_mode == "card"
+                    else None
+                ),
                 "error_code": None,
             }
         if proposal.action == "add":
@@ -2309,12 +2469,26 @@ class OrderDialog:
                 new_cart = remove_item(cart, dish.dish_id)
                 response = f"«{dish.name}» удалено из корзины."
         changes = _invalidated(state)
-        editing_cart = state.get("order_stage") == "editing_cart"
+        suspended = state.get("checkout_suspended") is True
+        suspended_return_stage = state.get("checkout_return_stage")
+        return_stage = (
+            suspended_return_stage
+            if suspended and isinstance(suspended_return_stage, str)
+            else state.get("order_stage", "idle")
+        )
+        editing_cart = not suspended and return_stage == "editing_cart"
         if editing_cart:
             response += " Когда закончите, выберите «Вернуться к итогу»."
         changes.update(
             cart=_dump_cart(new_cart),
-            order_stage="editing_cart" if editing_cart else "idle",
+            # A suspended cart mutation invalidates the quote/revision but is not
+            # a checkout transition: preserve the exact field/edit stage so its
+            # navigation authority remains usable for explicit resume/cancel.
+            order_stage=return_stage
+            if suspended
+            else "editing_cart"
+            if editing_cart
+            else "idle",
             last_referenced_dish_id=str(resolved[-1][0].dish_id),
             last_referenced_dish_name=_display_name(resolved[-1][0].name),
             pending_action=None,
@@ -2479,14 +2653,25 @@ class OrderDialog:
             }
 
         changes = _invalidated(state)
-        editing_cart = state.get("order_stage") == "editing_cart"
+        suspended = state.get("checkout_suspended") is True
+        suspended_return_stage = state.get("checkout_return_stage")
+        return_stage = (
+            suspended_return_stage
+            if suspended and isinstance(suspended_return_stage, str)
+            else state.get("order_stage", "idle")
+        )
+        editing_cart = not suspended and return_stage == "editing_cart"
         response = "Изменения применены: " + "; ".join(descriptions) + "."
         if editing_cart:
             response += " Когда закончите, выберите «Вернуться к итогу»."
         last_dish = resolved[-1][-1][0]
         changes.update(
             cart=_dump_cart(candidate_cart),
-            order_stage="editing_cart" if editing_cart else "idle",
+            order_stage=return_stage
+            if suspended
+            else "editing_cart"
+            if editing_cart
+            else "idle",
             last_referenced_dish_id=str(last_dish.dish_id),
             last_referenced_dish_name=_display_name(last_dish.name),
             pending_action=None,
@@ -2766,10 +2951,18 @@ class OrderDialog:
             confirmation_key=uuid4().hex,
             confirmed_at=datetime.now(ZoneInfo("UTC")).isoformat(),
         )
+        archive = state.get("confirmed_order_archive")
+        confirmed_count = (len(archive) if isinstance(archive, list) else 0) + 1
+        response = CONFIRMED_MESSAGE
+        if confirmed_count >= MAX_CONFIRMED_SNAPSHOTS:
+            response += (
+                " Достигнут лимит пяти сохранённых подтверждений; начать новый "
+                "заказ в этом диалоге пока нельзя. Меню и корзина остаются доступны."
+            )
         return {
             "confirmed_order": confirmed.model_dump(mode="json"),
             "summary_session_id": None,
             "order_stage": "confirmed",
-            "response": CONFIRMED_MESSAGE,
+            "response": response,
             "error_code": None,
         }

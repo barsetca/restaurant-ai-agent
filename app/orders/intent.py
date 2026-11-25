@@ -31,7 +31,7 @@ INTENT_SYSTEM_PROMPT = """Ты контекстный классификатор
 Верни только структурированный outcome по схеме. Ты не изменяешь корзину и не считаешь цены.
 Учитывай безопасный JSON-контекст: текущий этап, ожидаемый ввод, наличие корзины,
 недавние семантические события и allowlist действий. Никогда не предлагай действие вне allowlist.
-Действия: faq, browse_menu, search_menu, dish_info, add, set_quantity, decrement,
+Действия: faq, browse_menu, search_menu, dish_info, referenced_dish_info, add, set_quantity, decrement,
 remove, clear, view_cart, checkout, cancel, new_order.
 previous_order означает вопрос о ранее подтвержденном снимке заказа, а не о текущей корзине.
 Для каждого блюда сохрани исходную словоформу в name, а в lookup_query верни краткую
@@ -53,6 +53,20 @@ add означает увеличить количество: «еще одну�
 командой изменить корзину: при неоднозначности уточни намерение.
 «убери один X» = decrement; «убери X из корзины» = remove.
 Вопросы о часах, доставке и ресторане = faq.
+Для dish_info различай намерение: card — открыть/показать карточку или вид блюда;
+price — цена; ingredients — состав; allergens — аллергены; availability — доступность;
+ingredient_presence — вопрос о конкретном ингредиенте; full — только общий запрос.
+Для ingredient_presence верни конкретный ингредиент в ingredient_query. Не превращай
+адресный вопрос о свойстве в card/full. Опечатки и вежливые естественные формулировки
+классифицируй по смыслу. Для прочих действий dish_info_mode=full и ingredient_query=null.
+Если пользователь однозначно ссылается на последнее блюдо («это блюдо», «его»), используй
+referenced_dish_info с теми же dish_info_mode/ingredient_query и без items.
+
+Если пользователь направляет глагол показа на конкретно названное блюдо (например,
+«покажи [блюдо]», «покажи мне [блюдо]», «можно посмотреть [блюдо]»), это dish_info
+с dish_info_mode=card даже без слова «карточка». search_menu/browse_menu выбирай только
+для явного поиска, списка, категории или нескольких блюд. Не заменяй card на список
+только потому, что поиск backend может вернуть один результат.
 
 SAFE_ORDER_CONTEXT_JSON:
 {context_json}"""
@@ -174,12 +188,21 @@ class UnsafeStructuredOutcomeError(ValueError):
 def _normalized_action_payload(
     result: ApiContextualIntentResult,
 ) -> dict[str, object]:
-    if result.action in _ITEM_PAYLOAD_ACTIONS:
+    if (
+        result.action in _ITEM_PAYLOAD_ACTIONS
+        or result.action == "referenced_dish_info"
+    ):
         return {
-            "items": [item.model_dump(mode="python") for item in result.items],
+            "items": (
+                [item.model_dump(mode="python") for item in result.items]
+                if result.action in _ITEM_PAYLOAD_ACTIONS
+                else []
+            ),
             "query": None,
             "category": None,
             "dietary_tags": [],
+            "dish_info_mode": result.dish_info_mode,
+            "ingredient_query": result.ingredient_query,
         }
     if result.action in _SELECTOR_PAYLOAD_ACTIONS:
         return {
@@ -187,12 +210,16 @@ def _normalized_action_payload(
             "query": result.query,
             "category": result.category,
             "dietary_tags": result.dietary_tags,
+            "dish_info_mode": "full",
+            "ingredient_query": None,
         }
     return {
         "items": [],
         "query": None,
         "category": None,
         "dietary_tags": [],
+        "dish_info_mode": "full",
+        "ingredient_query": None,
     }
 
 
@@ -201,6 +228,7 @@ def _api_result_contains_sensitive_data(result: ApiContextualIntentResult) -> bo
         result.query,
         result.category,
         result.question,
+        result.ingredient_query,
         *result.dietary_tags,
         *(item.name for item in result.items),
         *(item.lookup_query for item in result.items),
@@ -253,6 +281,8 @@ def _safe_debug_response_json(result: ApiContextualIntentResult) -> str:
         "clarification_type": result.clarification_type,
         "question": redacted(result.question),
         "reason": result.reason,
+        "dish_info_mode": result.dish_info_mode,
+        "ingredient_query": redacted(result.ingredient_query),
     }
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if len(encoded) <= _MAX_DEBUG_RESPONSE_JSON_CHARACTERS:
@@ -293,12 +323,20 @@ def _api_result_validation_facts(
     )
 
     if result.kind == "action":
+        dish_fields_valid = (
+            result.action in {"dish_info", "referenced_dish_info"}
+            or (result.dish_info_mode == "full" and result.ingredient_query is None)
+        ) and (
+            (result.dish_info_mode == "ingredient_presence")
+            == (result.ingredient_query is not None)
+        )
         if (
             result.action is None
             or result.clarification_type is not None
             or result.question is not None
             or result.reason is not None
             or result.operations
+            or not dish_fields_valid
         ):
             return quantity_present, quantity_valid, "invalid_action_variant_payload"
         if not quantities_in_range:
@@ -322,6 +360,8 @@ def _api_result_validation_facts(
             and result.clarification_type is None
             and result.question is None
             and result.reason is None
+            and result.dish_info_mode == "full"
+            and result.ingredient_query is None
         )
         if not root_is_neutral:
             return False, False, "invalid_actions_variant_payload"
@@ -366,6 +406,8 @@ def _api_result_validation_facts(
             and result.clarification_type is not None
             and result.question is not None
             and result.reason is None
+            and result.dish_info_mode == "full"
+            and result.ingredient_query is None
         )
         return (
             quantity_present,
@@ -382,6 +424,8 @@ def _api_result_validation_facts(
         and result.clarification_type is None
         and result.question is None
         and result.reason is not None
+        and result.dish_info_mode == "full"
+        and result.ingredient_query is None
     )
     return (
         quantity_present,
@@ -757,4 +801,6 @@ async def safe_extract(
         query=outcome.query,
         category=outcome.category,
         dietary_tags=outcome.dietary_tags,
+        dish_info_mode=outcome.dish_info_mode,
+        ingredient_query=outcome.ingredient_query,
     )

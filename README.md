@@ -62,6 +62,19 @@ Store the output as `THREAD_ID_HMAC_SECRET`; do not reuse the Telegram token. `T
 
 FAQ and Telegram are disabled by default, so ordinary local startup requires neither OpenAI/Google credentials nor a Telegram token. Relevant FAQ settings are:
 
+Optional dish photos use `MENU_MEDIA_ROOT`. Compose sets it to `/app/static` and
+mounts host `./static` read-only. Put lowercase JPEG/PNG files under
+`static/dishes/`; missing, unsafe, corrupt, oversized, or caption-incompatible
+media safely falls back to the unchanged text dish card. Media files are ignored
+by Git and the Docker build context.
+
+For an acknowledged `DISH_DETAIL` photo with the same logical `image_path`, a
+quantity change edits only the existing Telegram caption and keyboard. It does
+not reopen, reread, decode, or upload the local file. Removing or corrupting the
+local file therefore does not affect that already-delivered photo; every new
+upload still performs complete current resolver validation. Telegram text
+fallback is limited to an explicit set of confirmed media-specific rejections.
+
 ```text
 FAQ_ENABLED
 OPENAI_API_KEY
@@ -176,6 +189,10 @@ The command is repeatable and protected by a PostgreSQL advisory lock. It create
 
 Migration `0002` adds explicit `menu_items.dietary_tags TEXT[] NOT NULL DEFAULT '{}'`. Apply it through the normal explicit Alembic command before using M4 tools against a database. Dietary tags are source data; they are never inferred from ingredients or allergens. The matching Google Sheets Menu column and synchronization remain M7 work.
 
+Migration `0003` adds nullable `menu_items.image_path VARCHAR(255)`. It stores only
+a relative logical reference such as `dishes/bruschetta_tomatoes.jpg`; files and
+binary image data are not stored in PostgreSQL.
+
 ## Development menu seed
 
 After applying migration `0002`, populate a development database with the 15-item synthetic European menu using an explicit command:
@@ -186,6 +203,18 @@ docker compose exec backend /app/.venv/bin/python -m scripts.seed_menu
 ```
 
 The command is idempotent: stable UUIDs and `dev-menu-*` source IDs identify only its own rows. A repeated run restores those rows to the declared seed values without creating duplicates or changing other menu records. It performs no schema migration, does not run at backend startup, and never deletes arbitrary data. Review `DATABASE_URL` before running it; the command writes to the configured database and prints only safe JSON counters.
+
+After those 15 rows exist, assign the agreed logical image references manually:
+
+```bash
+APP_ENV=development uv run python -m scripts.seed_dish_images
+```
+
+This separate idempotent command changes only `image_path`, validates all 15 UUIDs
+before updating, and uses one transaction. It never runs at startup and does not
+require physical photos. `APP_ENV=development` is only an explicit operator guard;
+it does not prove that `DATABASE_URL` points to a development database, so verify
+the target independently before running it.
 
 ## MCP menu tools
 
@@ -212,6 +241,10 @@ The Telegram order flow supports menu search/details, Russian word forms through
 
 Outside contact collection, bounded semantic clarification and server-side choices support safe continuation. During name, phone, address and time collection or editing, ordinary text is handled only by the deterministic validator for the expected field, without FAQ or LLM calls; the dedicated cancel-checkout callback preserves the cart. Session- and revision-bound callbacks reject stale actions, and the bounded update replay guard prevents duplicate mutations.
 
+While checkout is explicitly suspended, the expected contact stage is preserved but ordinary text is never captured into it. Contact-like text is rejected before LLM/RAG; safe dish/restaurant questions can use the existing semantic/FAQ paths without resuming checkout. Only the current session-bound **Вернуться к оформлению** action resumes. Exact `Меню`, `🍽 Меню`, `Корзина`, and `🛒 Корзина` commands are handled before active contact input and create the same suspension transition. Each real ACTIVE → SUSPENDED transition emits one notice; subsequent suspended navigation does not repeat it.
+
+Natural dish requests use one strict semantic result. An explicit request to see a dish opens the existing authoritative `DISH_DETAIL` catalog card (including photo/text fallback); questions about price, ingredients or allergens receive only the grounded requested property. The model never assigns a dish UUID or supplies factual dish data. Telegram provides a persistent two-button reply keyboard (`🍽 Меню`, `🛒 Корзина`) on replies that do not require inline markup; contextual inline catalog/checkout controls are retained.
+
 `restaurant_settings` must contain a canonical non-negative integer `delivery_fee_minor`. There is no application default. For the approved development value:
 
 ```sql
@@ -232,6 +265,38 @@ The command uses `ON CONFLICT DO NOTHING`: it preserves all existing values and 
 The final summary has revision- and independent-session-bound inline actions: **Подтвердить / Изменить / Отменить заказ**. Checkout can be explicitly suspended into the catalog, cart, or FAQ without losing validated fields. FAQ mode is entered only by its session-bound button and supports multiple questions until explicit **Вернуться к оформлению**. Cart changes during suspension invalidate the quote but preserve contacts. Every rendered summary has a fresh opaque session ID, so buttons from an older summary cannot confirm, edit, or cancel after navigation and return. Edit offers cart, name, phone, address, time, and fresh-summary choices; time editing reuses the bounded date/slot button picker. A real change invalidates the previous quote and requires explicit confirmation again. Cancel requires a second destructive confirmation.
 
 Confirmation produces an immutable checkpoint `confirmed_order` for M6 and replies that the order has not yet been placed. «Новый заказ» archives it in FIFO order and starts an empty draft; at most five current/archive snapshots are retained per thread. `/start` is non-destructive and confirmed snapshots survive draft cancellation. Telegram responses use one sanitized delivery helper: only pre-delivery `ConnectError` gets one bounded retry; ambiguous timeouts are not retried. None of these actions writes `orders`, `order_items`, or `calendar_jobs`.
+
+Для абсолютно нового Telegram thread первый catalog checkpoint сохраняет canonical business `draft_revision=0`. Навигация не увеличивает revision; первая cart mutation создаёт revision 1. Поэтому HOME → category → dish → `+` работает без предварительного text order action и так же работает после DEV reset. Mutation callbacks по-прежнему требуют exact active token, acknowledged message ID и revision. Safe stale diagnostics выводит только bounded reason code (`token_mismatch`, `active_message_mismatch`, `business_revision_mismatch` и фактические соседние варианты), без callback token, thread/chat ID, cart или user text.
+
+## DEV-only reset одного Telegram test thread
+
+`scripts/reset_test_thread.py` — ручной аварийный инструмент только для development acceptance. Он использует официальный `AsyncPostgresSaver.aprune([thread_id], strategy="delete")` и полностью удаляет из `checkpoints`, `checkpoint_blobs` и `checkpoint_writes` состояние одного exact thread: корзину, контакты, checkout, до пяти confirmed snapshots, semantic/replay/pending metadata и catalog navigation. Операция необратима средствами приложения. Она не меняет `conversation_state`, `checkpoint_migrations`, меню, settings, заказы или Calendar и не является production retention/pruning solution.
+
+Все три команды требуют exact `APP_ENV=development`. Это только guard: значение не доказывает, что `DATABASE_URL` указывает на development database. Перед reset владелец обязан проверить имя БД в `status`, exact thread ID и остановить backend и любой другой writer этого thread. Межпроцессного lock у CLI нет.
+
+Получение thread ID использует тот же production HMAC helper и текущий `THREAD_ID_HMAC_KEY_ID`. Наиболее безопасен интерактивный ввод: chat ID не печатается в результате и не попадает в shell history/process arguments.
+
+```bash
+docker compose run --rm --no-deps -e APP_ENV=development backend /app/.venv/bin/python -m scripts.reset_test_thread resolve-thread
+```
+
+Вариант `resolve-thread --chat-id CHAT_ID` допустим, но numeric chat ID сохранится в shell history и может быть виден в process list. Инструмент не выводит secret/chat ID, не перечисляет threads, не обращается к Telegram API и не пишет в PostgreSQL. В текущем проекте нет безопасного handler/log/tool для получения numeric chat ID: владелец должен взять ID из уже доверенного локального источника. Не используйте сторонних Telegram-ботов, не раскрывайте bot token/HMAC secret и не просматривайте checkpoint payloads. Если ID неизвестен, reset заблокирован; минимальный project-native способ его получения требует отдельного архитектурного согласования.
+
+Полный owner runbook (все команды однострочные):
+
+1. Собрать backend из актуального working tree: `docker compose build backend`.
+2. Остановить backend и другие writers exact test thread: `docker compose stop backend`.
+3. Получить собственный numeric test chat ID из доверенного локального источника и интерактивно вычислить exact thread ID командой выше.
+4. Проверить итоговую Compose-конфигурацию без вывода значений secrets: `docker compose config -q`.
+5. Выполнить read-only status: `docker compose run --rm --no-deps -e APP_ENV=development backend /app/.venv/bin/python -m scripts.reset_test_thread status --thread-id THREAD_ID`.
+6. Проверить `database`, `found`, counts всех трёх checkpoint-таблиц, `confirmed_snapshots` и `reset_allowed` (при limit-case ожидается `confirmed_snapshots=5`; `unknown`/`unavailable` не считать нулём). Имя БД само по себе не доказывает её безопасность.
+7. Осознанно подтвердить потерю состояния и выполнить exact reset: `docker compose run --rm --no-deps -e APP_ENV=development backend /app/.venv/bin/python -m scripts.reset_test_thread reset --thread-id THREAD_ID --confirm-thread-id THREAD_ID`.
+8. Повторить status из шага 5 и подтвердить `found=false`, нулевые counts и `confirmed_snapshots=unavailable`.
+9. Восстановить backend: `docker compose up -d backend`.
+10. Проверить запуск: `docker compose ps backend` и `docker compose logs --tail=100 backend`, затем `curl --fail http://localhost:8000/health/live` и `curl --fail http://localhost:8000/health/ready`.
+11. Первым Telegram-действием открыть меню, затем карточку блюда и выполнить первую кнопочную mutation. Не выполнять предварительную natural-language cart mutation: она может скрыть fresh-conversation revision defect. После проверки начать checkout и отменить его до confirmation; не создавать confirmed snapshot только ради reset-проверки.
+
+CLI возвращает JSON и ненулевой exit code при ошибке, не печатает traceback, DSN, credentials, PII или произвольный exception text. `RESET_OUTCOME_UNKNOWN` и `VERIFICATION_FAILED` означают: не повторять reset автоматически, запустить только read-only status. При `STATUS_FAILED` сначала проверить configuration/connectivity без destructive команды. При отказе до reset исправить конкретный guard/configuration. Если backend не запускается, оставить его остановленным, проверить safe startup logs/health и не продолжать Telegram acceptance. После успешной проверки возобновление backend выполняет только владелец.
 
 ## Tests
 
@@ -281,8 +346,10 @@ Live Google Sheets/OpenAI/Qdrant verification has passed on synthetic FAQ data, 
 
 ## Current status
 
-M1–M4 are accepted/READY. M5 remains **IN PROGRESS**. M5.2-A2.3, A3.1 through A3.4, and A4 are accepted. Owner LIVE acceptance confirmed all 11 A4 Telegram UX requirements on 2026-11-24, including recovery/picker/cancellation UX. M6 and M7 are **NOT STARTED**. No durable order or Calendar side effect exists in M5. Checkpoint PII retention/pruning, distributed multi-instance coordination, controlled crash injection, and multi-chat LIVE stress remain open.
+M1–M4, M5.2-A4 and M5.2-A5 are accepted. **M5 is ACCEPTED / COMPLETED** under owner decision D61; M6 is **NOT STARTED / READY FOR DESIGN**, and M7 is **NOT STARTED**. The final functional baseline is R5.3. Its regression evidence is 605 unit PASS (including 115 targeted tests), 15 isolated PostgreSQL 17 C.UTF-8 integration PASS, 17 known PTB warnings, and 3 Qdrant SKIP because `TEST_QDRANT_URL` was unset. M5 confirmation remains a checkpoint snapshot only: it does not create `orders`, `order_items`, or `calendar_jobs`.
+
+The accepted Low MVP limitation UX-A5-04 is that an incomplete named-dish viewing request may return a correct one-item list rather than a photo card. FEATURE-01/02, checkpoint retention/pruning, multi-instance locking, ambiguous free-text PII and Telegram delivery/keyboard visibility remain backlog or residual risks. Acceptance is for the agreed MVP scope, not a production-readiness claim.
 
 ## Next milestones
 
-The next roadmap increment is M5.2-A5 optional images; it does not start automatically and requires a separate task. M6 durable orders/Calendar and M7 admin/Menu/Settings sync remain not started. Checkpoint retention, distributed multi-instance coordination, evaluation and the remaining persistent-MCP verification risks stay open.
+The next activity is architecture and implementation planning for M6. Do not start M6 implementation or M7 without a separately approved task.

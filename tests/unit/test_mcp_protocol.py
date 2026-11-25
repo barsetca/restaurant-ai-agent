@@ -72,6 +72,7 @@ class FakeMenuService:
             ingredients=["томат"],
             allergens=[],
             available=True,
+            image_path="dishes/pasta.jpg",
         )
 
     async def calculate_cart(self, items: list[CartItemInput]):
@@ -149,6 +150,7 @@ async def test_protocol_lists_and_calls_all_tools_with_structured_output() -> No
         )
         assert search.is_error is False
         assert search.structured_content["items"][0]["price_minor"] == 1234
+        assert "image_path" not in search.structured_content["items"][0]
 
         browse = await client.call_tool("search_menu", {})
         assert browse.is_error is False
@@ -184,6 +186,7 @@ async def test_protocol_lists_and_calls_all_tools_with_structured_output() -> No
         detail = await client.call_tool("get_dish", {"dish_id": str(KNOWN_DISH_ID)})
         assert detail.is_error is False
         assert detail.structured_content["available"] is True
+        assert detail.structured_content["image_path"] == "dishes/pasta.jpg"
 
         cart = await client.call_tool(
             "calculate_cart",

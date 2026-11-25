@@ -118,6 +118,7 @@ async def test_telegram_without_faq_builds_safe_agent_once(monkeypatch) -> None:
         catalog_menu_factory=build_telegram_application.call_args.kwargs[
             "catalog_menu_factory"
         ],
+            menu_media_root=None,
     )
     assert callable(build_telegram_application.call_args.kwargs["catalog_menu_factory"])
     manager_factory.assert_called_once()

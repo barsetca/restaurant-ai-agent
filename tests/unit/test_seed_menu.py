@@ -27,7 +27,9 @@ def test_development_menu_seed_distribution_and_m4_test_coverage() -> None:
         "Десерты": 2,
         "Напитки": 2,
     }
-    assert sum(not item.available for item in DEV_MENU_ITEMS) == 1
+    unavailable_items = [item for item in DEV_MENU_ITEMS if not item.available]
+    assert [item.source_row_id for item in unavailable_items] == ["dev-menu-011"]
+    assert unavailable_items[0].name == "Утиная ножка с апельсиновым соусом"
     assert sum(bool(item.dietary_tags) for item in DEV_MENU_ITEMS) >= 5
     assert sum(bool(item.allergens) for item in DEV_MENU_ITEMS) >= 5
     assert len({item.price_minor for item in DEV_MENU_ITEMS}) >= 10

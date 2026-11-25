@@ -18,6 +18,7 @@ def menu_item(
     available: bool = True,
     dietary_tags: list[str] | None = None,
     category: str = "main",
+    image_path: str | None = None,
 ) -> MenuItem:
     return MenuItem(
         id=item_id or uuid4(),
@@ -31,6 +32,7 @@ def menu_item(
         price_minor=price_minor,
         currency=currency,
         available=available,
+        image_path=image_path,
     )
 
 
@@ -103,12 +105,13 @@ def test_search_escapes_sql_like_wildcards() -> None:
 
 @pytest.mark.asyncio
 async def test_get_dish_reports_availability_and_missing() -> None:
-    item = menu_item(available=False)
+    item = menu_item(available=False, image_path="dishes/pasta.jpg")
     service = MenuService(FakeRepository([item]))
 
     detail = await service.get_dish(item.id)
     assert detail.available is False
     assert detail.ingredients == ["паста", "томат"]
+    assert detail.image_path == "dishes/pasta.jpg"
     with pytest.raises(DishNotFoundError):
         await service.get_dish(uuid4())
 

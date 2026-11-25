@@ -51,12 +51,17 @@ class AgentResponse:
     checkout_session_id: str | None = None
     checkout_suspended: bool = False
     checkout_suspend_mode: str | None = None
+    checkout_just_suspended: bool = False
     checkout_navigation_id: str | None = None
     summary_session_id: str | None = None
     delivery_picker: dict[str, Any] | None = None
     post_cancel_navigation_id: str | None = None
     catalog_recovery_screen: str | None = None
     stale_summary_navigation_id: str | None = None
+    last_action: str | None = None
+    last_referenced_dish_id: str | None = None
+    catalog_open_dish_id: str | None = None
+    can_start_new_order: bool = False
 
 
 @dataclass(frozen=True)
@@ -152,6 +157,8 @@ class AgentService:
             "callback_action": callback_action,
             "callback_revision": callback_revision,
             "callback_confirmation_id": callback_confirmation_id,
+            "catalog_open_dish_id": None,
+            "checkout_just_suspended": False,
         }
         config: RunnableConfig | None = None
         if conversation_id:
@@ -227,7 +234,16 @@ class AgentService:
         snapshot = await self._graph.aget_state(
             {"configurable": {"thread_id": conversation_id}}
         )
-        return dict(snapshot.values)
+        values = getattr(snapshot, "values", None)
+        return dict(values) if isinstance(values, dict) else {}
+
+    async def mark_global_keyboard_offered(self, conversation_id: str) -> None:
+        """Persist only an offer attempt, never a client-visibility guarantee."""
+        async with self.thread_lifecycle(conversation_id):
+            await self._graph.aupdate_state(
+                {"configurable": {"thread_id": conversation_id}},
+                {"global_keyboard_offered": True},
+            )
 
     async def commit_catalog_unlocked(
         self,
@@ -366,6 +382,10 @@ class AgentService:
         post_cancel_navigation_id = result.get("post_cancel_navigation_id")
         catalog_recovery_screen = result.get("catalog_recovery_screen")
         stale_summary_navigation_id = result.get("stale_summary_navigation_id")
+        archive = result.get("confirmed_order_archive")
+        confirmed_count = (len(archive) if isinstance(archive, list) else 0) + (
+            1 if isinstance(result.get("confirmed_order"), dict) else 0
+        )
         return AgentResponse(
             text=text,
             order_stage=result.get("order_stage")
@@ -390,6 +410,7 @@ class AgentService:
                 if isinstance(result.get("checkout_suspend_mode"), str)
                 else None
             ),
+            checkout_just_suspended=result.get("checkout_just_suspended") is True,
             checkout_navigation_id=(
                 checkout_navigation_id
                 if isinstance(checkout_navigation_id, str)
@@ -415,6 +436,24 @@ class AgentService:
                 stale_summary_navigation_id
                 if isinstance(stale_summary_navigation_id, str)
                 else None
+            ),
+            last_action=(
+                result.get("last_action")
+                if isinstance(result.get("last_action"), str)
+                else None
+            ),
+            last_referenced_dish_id=(
+                result.get("last_referenced_dish_id")
+                if isinstance(result.get("last_referenced_dish_id"), str)
+                else None
+            ),
+            catalog_open_dish_id=(
+                result.get("catalog_open_dish_id")
+                if isinstance(result.get("catalog_open_dish_id"), str)
+                else None
+            ),
+            can_start_new_order=(
+                result.get("order_stage") == "confirmed" and confirmed_count < 5
             ),
         )
 

@@ -3,6 +3,7 @@ import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Protocol
 from uuid import UUID
@@ -17,7 +18,7 @@ from app.catalog_ui import (
     navigate,
     prepare_render,
     render_screen,
-    resolve_callback,
+    resolve_callback_with_reason,
 )
 from app.catalog_ui.rendering import RenderData
 from app.catalog_ui.navigation import CATEGORIES_PAGE_SIZE, normalize_offset
@@ -448,12 +449,15 @@ async def run_catalog_update(
     callback_message_id: int | None = None,
     recovery: bool = False,
     recovery_screen: CatalogScreen = CatalogScreen.HOME,
+    recovery_dish_id: UUID | None = None,
     checkout_delivery: Callable[[AgentResponse], Awaitable[object]] | None = None,
+    media_root: Path | None = None,
 ) -> str:
     """Run prepare/delivery/ack under AgentService's single thread lock."""
     started = perf_counter()
     lock_wait_started = started
     business: dict[str, Any] | None = None
+    initialization: dict[str, Any] = {}
     mcp_mutation = 0.0
     reads = CatalogReadTimings()
     ui_render = 0.0
@@ -462,6 +466,11 @@ async def run_catalog_update(
         lock_wait = perf_counter() - lock_wait_started
         checkpoint_started = perf_counter()
         values = await service.checkpoint_values_unlocked(conversation_id)
+        if "draft_revision" not in values:
+            # A missing key is the canonical pristine business revision. Persist it
+            # with the first catalog checkpoint without incrementing on navigation.
+            values["draft_revision"] = 0
+            initialization["draft_revision"] = 0
         checkpoint_load = perf_counter() - checkpoint_started
         if update_id is not None:
             processed_ids = {
@@ -482,6 +491,11 @@ async def run_catalog_update(
                 return "replay"
         state = CatalogUiState.from_checkpoint(values.get("catalog_ui"))
         if recovery:
+            if (
+                recovery_screen is CatalogScreen.DISH_DETAIL
+                and recovery_dish_id is None
+            ):
+                raise ValueError("dish recovery requires a dish id")
             current_stage = values.get("order_stage", "idle")
             if (
                 current_stage in _CHECKOUT_STAGES
@@ -522,19 +536,30 @@ async def run_catalog_update(
                     "retired_tokens": retired[-32:],
                     "category_id": None,
                     "offset": 0,
-                    "selected_dish_id": None,
+                    "selected_dish_id": (
+                        str(recovery_dish_id)
+                        if recovery_screen is CatalogScreen.DISH_DETAIL
+                        else None
+                    ),
                     "categories_offset": 0,
                     "cart_return": None,
                 }
             )
         else:
-            action = resolve_callback(
+            action, stale_reason = resolve_callback_with_reason(
                 state,
                 payload,
                 message_id=callback_message_id,
                 draft_revision=values.get("draft_revision"),
             )
             if action is None:
+                logger.info(
+                    "Catalog callback rejected as stale",
+                    extra={
+                        "operation": "catalog_stale_reason",
+                        "stale_reason": stale_reason,
+                    },
+                )
                 _timing(
                     "catalog_stale",
                     started,
@@ -666,6 +691,12 @@ async def run_catalog_update(
         if rendered_data is None:
             async with _timed_menu_session(menu_factory, reads) as menu:
                 state, data = await _render_data(menu, state, values)
+                if (
+                    recovery
+                    and recovery_screen is CatalogScreen.DISH_DETAIL
+                    and data.dish is not None
+                ):
+                    state = state.model_copy(update={"category_id": data.dish.category})
         else:
             state, data = rendered_data
         ui_render_started = perf_counter()
@@ -682,11 +713,14 @@ async def run_catalog_update(
         )
         ui_render = perf_counter() - ui_render_started
         checkpoint_save_started = perf_counter()
+        checkpoint_business = dict(initialization)
+        if business is not None:
+            checkpoint_business.update(business)
         committed = await service.commit_catalog_unlocked(
             conversation_id,
             update_id,
             prepared.to_checkpoint(),
-            business=business,
+            business=checkpoint_business or None,
         )
         checkpoint_save = perf_counter() - checkpoint_save_started
         if committed.replayed:
@@ -714,6 +748,9 @@ async def run_catalog_update(
             # user-initiated HOME is deliberately sent instead; inline catalog
             # navigation remains edit-first.
             active_message_id=None if recovery else state.active_message_id,
+            active_message_kind=state.active_message_kind,
+            active_media_path=state.active_media_path,
+            media_root=media_root,
         )
         telegram_delivery = perf_counter() - delivery_started
         if delivered.outcome is not CatalogDeliveryOutcome.SUCCESS:
@@ -729,13 +766,40 @@ async def run_catalog_update(
                 reads=reads,
             )
             return "unknown"
+        old_message_id = state.active_message_id
         acknowledged = acknowledge_render(
-            prepared, token=pending.token, message_id=delivered.message_id
+            prepared,
+            token=pending.token,
+            message_id=delivered.message_id,
+            message_kind=delivered.message_kind,
+            media_path=delivered.media_path,
         )
         acknowledgement_started = perf_counter()
         await service.acknowledge_catalog_unlocked(
             conversation_id, acknowledged.to_checkpoint()
         )
+        if (
+            delivered.replaced_message
+            and old_message_id is not None
+            and old_message_id != delivered.message_id
+        ):
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=old_message_id)
+            except Exception:
+                try:
+                    await bot.edit_message_reply_markup(
+                        chat_id=chat_id,
+                        message_id=old_message_id,
+                        reply_markup=None,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Catalog replacement cleanup failed",
+                        extra={
+                            "exception_type": type(exc).__name__,
+                            "operation": "catalog_cleanup",
+                        },
+                    )
         _timing(
             "catalog_mutation" if business is not None else "catalog_navigation",
             started,

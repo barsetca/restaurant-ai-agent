@@ -20,6 +20,7 @@ class AgentState(TypedDict, total=False):
     checkout_suspended: bool
     checkout_return_stage: str | None
     checkout_suspend_mode: str | None
+    checkout_just_suspended: bool
     checkout_navigation_id: str | None
     summary_session_id: str | None
     delivery_picker: dict[str, Any] | None
@@ -49,3 +50,7 @@ class AgentState(TypedDict, total=False):
     catalog_transition: dict[str, Any] | None
     catalog_order_action: str | None
     catalog_order_ui: dict[str, Any] | None
+    catalog_open_dish_id: str | None
+    # Best-effort server-side record that the global keyboard was offered.  It
+    # never claims that Telegram rendered it on the user's device.
+    global_keyboard_offered: bool

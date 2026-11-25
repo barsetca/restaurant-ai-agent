@@ -127,6 +127,7 @@ class MenuService:
             ingredients=list(item.ingredients),
             allergens=list(item.allergens),
             available=item.available,
+            image_path=item.image_path,
         )
 
     async def calculate_cart(self, items: list[CartItemInput]) -> CartQuote:

@@ -73,7 +73,13 @@ class FakeMenu:
             items=[
                 DishSummary(
                     **item.model_dump(
-                        exclude={"description", "ingredients", "allergens", "available"}
+                        exclude={
+                            "description",
+                            "ingredients",
+                            "allergens",
+                            "available",
+                            "image_path",
+                        }
                     )
                 )
                 for item in values
@@ -125,7 +131,11 @@ class FakeSettings:
         return self.delivery
 
 
-def dialog(menu: FakeMenu, settings: FakeSettings | None = None) -> OrderDialog:
+def dialog(
+    menu: FakeMenu,
+    settings: FakeSettings | None = None,
+    extractor: object | None = None,
+) -> OrderDialog:
     @asynccontextmanager
     async def factory():
         yield menu
@@ -133,7 +143,7 @@ def dialog(menu: FakeMenu, settings: FakeSettings | None = None) -> OrderDialog:
     return OrderDialog(
         factory,
         settings or FakeSettings(),
-        None,
+        extractor,
         now=lambda: datetime(2026, 11, 18, 12, 0, tzinfo=ZoneInfo("Europe/Madrid")),
     )
 
@@ -160,7 +170,18 @@ async def checkout_through_phone(order: OrderDialog, current: DishDetail) -> dic
 @pytest.mark.asyncio
 async def test_checkout_faq_interleaving_requires_explicit_resume() -> None:
     current = dish("Рататуй")
-    order = dialog(FakeMenu([current]))
+
+    class FaqExtractor:
+        def __init__(self) -> None:
+            self.messages: list[str] = []
+
+        async def extract(self, message: str, context: object) -> ActionOutcome:
+            del context
+            self.messages.append(message)
+            return ActionOutcome(action="faq")
+
+    extractor = FaqExtractor()
+    order = dialog(FakeMenu([current]), extractor=extractor)
     state = await checkout_through_phone(order, current)
     revision = state["draft_revision"]
     checkout_session = state["checkout_session_id"]
@@ -183,7 +204,9 @@ async def test_checkout_faq_interleaving_requires_explicit_resume() -> None:
 
     for question in ("Во сколько вы работаете?", "Есть ли доставка?"):
         route, proposal = await order.classify({**state, "user_message": question})
-        assert (route, proposal) == ("faq", None)
+        assert route == "faq"
+        assert proposal is not None
+    assert extractor.messages == ["Во сколько вы работаете?", "Есть ли доставка?"]
 
     resumed = await order.handle(
         {
@@ -443,7 +466,6 @@ async def test_cancel_checkout_while_suspended_preserves_cart() -> None:
 @pytest.mark.asyncio
 async def test_faq_suspension_survives_restart_without_exposing_contacts() -> None:
     current = dish("Рататуй")
-    order = dialog(FakeMenu([current]))
 
     class CapturingFaq:
         def __init__(self) -> None:
@@ -453,7 +475,13 @@ async def test_faq_suspension_survives_restart_without_exposing_contacts() -> No
             self.questions.append(question)
             return "Синтетический FAQ-ответ."
 
+    class FaqExtractor:
+        async def extract(self, message: str, context: object) -> ActionOutcome:
+            del message, context
+            return ActionOutcome(action="faq")
+
     faq = CapturingFaq()
+    order = dialog(FakeMenu([current]), extractor=FaqExtractor())
     saver = InMemorySaver()
     config = {"configurable": {"thread_id": "a4-faq-restart"}}
     graph = build_agent_graph(faq, checkpointer=saver, order_dialog=order)

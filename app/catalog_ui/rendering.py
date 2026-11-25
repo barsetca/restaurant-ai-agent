@@ -7,6 +7,7 @@ from app.catalog_ui.callbacks import encode_callback
 from app.catalog_ui.models import (
     CatalogAction,
     CatalogActionKind,
+    CatalogMessageKind,
     CatalogScreen,
     CatalogUiState,
     NavigationContext,
@@ -104,6 +105,7 @@ def render_screen(state: CatalogUiState, data: RenderData) -> RenderedScreen:
     screen = state.requested_screen
     rows: list[list[RenderedButton]] = []
     checkout_available: bool | None = None
+    media_path: str | None = None
     if screen is CatalogScreen.HOME:
         text = "<b>🍽 Ресторан</b>\n\nВыберите блюдо из меню."
         rows.append([_button("Меню", CatalogActionKind.OPEN_CATEGORIES)])
@@ -194,6 +196,7 @@ def render_screen(state: CatalogUiState, data: RenderData) -> RenderedScreen:
         ):
             text = "<b>Блюдо недоступно</b>\nВернитесь к списку и обновите меню."
         else:
+            media_path = dish.image_path
             quantity = _cart_quantity(data, dish.dish_id)
             lines = [
                 f"<b>🍽 {_safe(dish.name, limit=None)}</b>",
@@ -335,7 +338,7 @@ def render_screen(state: CatalogUiState, data: RenderData) -> RenderedScreen:
                     )
                 ]
             )
-        elif not data.checkout_suspended:
+        elif not checkout_available and not data.checkout_suspended:
             lines.append("Оформление сейчас недоступно.")
         text = "\n".join(lines)
     else:  # pragma: no cover - enum exhaustiveness guard
@@ -366,6 +369,7 @@ def render_screen(state: CatalogUiState, data: RenderData) -> RenderedScreen:
         text=text,
         rows=rows,
         checkout_available=checkout_available,
+        media_path=media_path,
     )
 
 
@@ -424,6 +428,8 @@ def acknowledge_render(
     *,
     token: str,
     message_id: int | None = None,
+    message_kind: CatalogMessageKind = CatalogMessageKind.TEXT,
+    media_path: str | None = None,
 ) -> CatalogUiState:
     pending = state.pending_render
     if pending is None or pending.token != token:
@@ -446,6 +452,8 @@ def acknowledge_render(
             "active_revision": pending.revision,
             "active_actions": pending.actions,
             "active_message_id": message_id,
+            "active_message_kind": message_kind,
+            "active_media_path": media_path,
             "active_navigation": navigation,
             "active_cart_return": pending.cart_return,
             "category_id": navigation.category_id,

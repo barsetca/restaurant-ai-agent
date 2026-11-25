@@ -55,12 +55,33 @@ def resolve_callback(
     draft_revision: int | None = None,
 ) -> CatalogAction | None:
     """Resolve only the acknowledged active registry; pending actions have no authority."""
+    action, _ = resolve_callback_with_reason(
+        state,
+        payload,
+        message_id=message_id,
+        draft_revision=draft_revision,
+    )
+    return action
+
+
+def resolve_callback_with_reason(
+    state: CatalogUiState,
+    payload: object,
+    *,
+    message_id: int | None = None,
+    draft_revision: int | None = None,
+) -> tuple[CatalogAction | None, str | None]:
+    """Resolve a callback and return a bounded, non-sensitive rejection reason."""
     decoded = decode_callback(payload)
-    if decoded is None or state.active_token is None:
-        return None
+    if decoded is None:
+        return None, "invalid_payload"
+    if state.active_token is None:
+        return None, "active_token_missing"
     token, index = decoded
-    if token != state.active_token or index >= len(state.active_actions):
-        return None
+    if token != state.active_token:
+        return None, "token_mismatch"
+    if index >= len(state.active_actions):
+        return None, "action_index_unknown"
     action = state.active_actions[index]
     if state.pending_render is not None and action.kind in {
         CatalogActionKind.INCREMENT,
@@ -72,12 +93,14 @@ def resolve_callback(
         CatalogActionKind.CHECKOUT,
         CatalogActionKind.CANCEL_CHECKOUT,
     }:
-        return None
-    if action.requires_acknowledged_screen and (
-        state.active_message_id is None
-        or message_id != state.active_message_id
-        or action.draft_revision is None
-        or draft_revision != action.draft_revision
-    ):
-        return None
-    return action
+        return None, "mutation_pending"
+    if action.requires_acknowledged_screen:
+        if state.active_message_id is None:
+            return None, "active_message_missing"
+        if message_id != state.active_message_id:
+            return None, "active_message_mismatch"
+        if action.draft_revision is None or draft_revision is None:
+            return None, "business_revision_missing"
+        if draft_revision != action.draft_revision:
+            return None, "business_revision_mismatch"
+    return action, None

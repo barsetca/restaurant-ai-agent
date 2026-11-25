@@ -1,9 +1,15 @@
 """Pure, Telegram-independent catalog UI domain."""
 
-from app.catalog_ui.callbacks import decode_callback, encode_callback, resolve_callback
+from app.catalog_ui.callbacks import (
+    decode_callback,
+    encode_callback,
+    resolve_callback,
+    resolve_callback_with_reason,
+)
 from app.catalog_ui.models import (
     CatalogAction,
     CatalogActionKind,
+    CatalogMessageKind,
     CatalogScreen,
     CatalogUiState,
     NavigationContext,
@@ -17,6 +23,7 @@ from app.catalog_ui.rendering import acknowledge_render, prepare_render, render_
 __all__ = [
     "CatalogAction",
     "CatalogActionKind",
+    "CatalogMessageKind",
     "CatalogScreen",
     "CatalogUiState",
     "NavigationContext",
@@ -31,4 +38,5 @@ __all__ = [
     "prepare_render",
     "render_screen",
     "resolve_callback",
+    "resolve_callback_with_reason",
 ]

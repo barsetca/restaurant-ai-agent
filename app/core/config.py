@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 import re
 
 from pydantic import Field, model_validator
@@ -18,6 +19,7 @@ class Settings(BaseSettings):
     app_port: int = 8000
     log_level: str = "INFO"
     database_url: str | None = None
+    menu_media_root: Path | None = None
     telegram_bot_token: str | None = None
     telegram_enabled: bool = False
     thread_id_hmac_secret: str | None = None

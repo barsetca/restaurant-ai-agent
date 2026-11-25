@@ -82,7 +82,14 @@ DEV_MENU_ITEMS = (
         source_row_id="dev-menu-004",
         name="Греческий салат",
         description="Томаты, огурцы, сладкий перец, оливки и сыр фета.",
-        ingredients=("томаты", "огурцы", "сладкий перец", "оливки", "фета", "красный лук"),
+        ingredients=(
+            "томаты",
+            "огурцы",
+            "сладкий перец",
+            "оливки",
+            "фета",
+            "красный лук",
+        ),
         allergens=("молоко",),
         dietary_tags=("vegetarian",),
         category="Салаты",
@@ -92,7 +99,13 @@ DEV_MENU_ITEMS = (
         source_row_id="dev-menu-005",
         name="Тёплый салат с курицей",
         description="Куриное филе, салатные листья, запечённый картофель и горчичная заправка.",
-        ingredients=("куриное филе", "салатные листья", "картофель", "томаты", "горчичная заправка"),
+        ingredients=(
+            "куриное филе",
+            "салатные листья",
+            "картофель",
+            "томаты",
+            "горчичная заправка",
+        ),
         allergens=("горчица",),
         dietary_tags=(),
         category="Салаты",
@@ -102,7 +115,13 @@ DEV_MENU_ITEMS = (
         source_row_id="dev-menu-006",
         name="Салат с печёной свёклой",
         description="Печёная свёкла, руккола, апельсин и грецкий орех с цитрусовой заправкой.",
-        ingredients=("свёкла", "руккола", "апельсин", "грецкий орех", "оливковое масло"),
+        ingredients=(
+            "свёкла",
+            "руккола",
+            "апельсин",
+            "грецкий орех",
+            "оливковое масло",
+        ),
         allergens=("орехи",),
         dietary_tags=("vegan",),
         category="Салаты",
@@ -140,7 +159,13 @@ DEV_MENU_ITEMS = (
         source_row_id="dev-menu-009",
         name="Ризотто с лесными грибами",
         description="Рис арборио с лесными грибами, пармезаном и тимьяном.",
-        ingredients=("рис арборио", "лесные грибы", "пармезан", "сливочное масло", "тимьян"),
+        ingredients=(
+            "рис арборио",
+            "лесные грибы",
+            "пармезан",
+            "сливочное масло",
+            "тимьян",
+        ),
         allergens=("молоко",),
         dietary_tags=("vegetarian",),
         category="Основные блюда",
@@ -150,7 +175,14 @@ DEV_MENU_ITEMS = (
         source_row_id="dev-menu-010",
         name="Рататуй с кускусом",
         description="Тушёные баклажаны, кабачки, перец и томаты с рассыпчатым кускусом.",
-        ingredients=("баклажан", "кабачок", "сладкий перец", "томаты", "кускус", "оливковое масло"),
+        ingredients=(
+            "баклажан",
+            "кабачок",
+            "сладкий перец",
+            "томаты",
+            "кускус",
+            "оливковое масло",
+        ),
         allergens=("глютен",),
         dietary_tags=("vegan",),
         category="Основные блюда",
@@ -165,6 +197,7 @@ DEV_MENU_ITEMS = (
         dietary_tags=(),
         category="Основные блюда",
         price_minor=2250,
+        # Permanent unavailable-item fixture for the initial MVP catalog filter.
         available=False,
     ),
     SeedMenuItem(
@@ -223,8 +256,15 @@ def validate_seed_data(items: tuple[SeedMenuItem, ...] = DEV_MENU_ITEMS) -> None
         raise ValueError("development menu source IDs must be unique")
     for item in items:
         if not item.source_row_id.startswith(DEV_MENU_SOURCE_PREFIX):
-            raise ValueError("development menu source ID is outside the owned namespace")
-        if not item.name or not item.description or not item.category or not item.ingredients:
+            raise ValueError(
+                "development menu source ID is outside the owned namespace"
+            )
+        if (
+            not item.name
+            or not item.description
+            or not item.category
+            or not item.ingredients
+        ):
             raise ValueError("development menu required text fields must be populated")
         if item.price_minor <= 0 or item.currency != "EUR":
             raise ValueError("development menu prices must be positive EUR minor units")
@@ -257,9 +297,13 @@ async def seed_menu(engine: AsyncEngine) -> dict[str, int | str]:
         for item in DEV_MENU_ITEMS:
             values = item.values()
             update_values = {key: value for key, value in values.items() if key != "id"}
-            statement = insert(MenuItem).values(**values).on_conflict_do_update(
-                index_elements=[MenuItem.id],
-                set_=update_values,
+            statement = (
+                insert(MenuItem)
+                .values(**values)
+                .on_conflict_do_update(
+                    index_elements=[MenuItem.id],
+                    set_=update_values,
+                )
             )
             await session.execute(statement)
 

@@ -25,6 +25,7 @@ class MenuItem(Base):
     price_minor: Mapped[int] = mapped_column(Integer, nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="EUR")
     available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    image_path: Mapped[str | None] = mapped_column(String(255))
 
 
 class RestaurantSetting(Base):

@@ -10,6 +10,8 @@ from app.agent.graph import build_agent_graph
 from app.agent.service import AgentService
 from app.bot.bootstrap import build_telegram_application, start_command
 from app.bot.handlers import (
+    _normalize_standalone_command,
+    _offer_global_keyboard_before_catalog,
     conversation_id_for_update,
     safe_send_reply,
     text_message_handler,
@@ -32,6 +34,9 @@ def _agent_service(
     checkout_suspended: bool = False,
     checkout_navigation_id: str | None = None,
     stale_summary_navigation_id: str | None = None,
+    last_action: str | None = None,
+    last_referenced_dish_id: str | None = None,
+    catalog_open_dish_id: str | None = None,
 ) -> tuple[AgentService, AsyncMock]:
     graph = AsyncMock()
     graph.ainvoke.return_value = {
@@ -45,6 +50,9 @@ def _agent_service(
         "checkout_suspended": checkout_suspended,
         "checkout_navigation_id": checkout_navigation_id,
         "stale_summary_navigation_id": stale_summary_navigation_id,
+        "last_action": last_action,
+        "last_referenced_dish_id": last_referenced_dish_id,
+        "catalog_open_dish_id": catalog_open_dish_id,
         "pending_destructive_action": (
             {"confirmation_id": confirmation_id}
             if confirmation_id is not None
@@ -62,8 +70,161 @@ def test_bootstrap_reuses_single_application_and_registers_agent_handler() -> No
         thread_id_hmac_secret=_HMAC_SECRET,
     )
     assert application.bot_data["agent_service"] is service
-    assert len(application.handlers[0]) == 5
+    assert len(application.handlers[0]) == 4
     assert len(application.error_handlers) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_catalog_only_path_offers_global_keyboard_once() -> None:
+    graph = AsyncMock()
+    graph.aget_state.return_value = SimpleNamespace(values={})
+    service = AgentService(graph)
+    target = SimpleNamespace(reply_text=AsyncMock())
+
+    await _offer_global_keyboard_before_catalog(service, "legacy-catalog", target)
+    graph.aget_state.return_value = SimpleNamespace(
+        values={"global_keyboard_offered": True}
+    )
+    await _offer_global_keyboard_before_catalog(service, "legacy-catalog", target)
+
+    target.reply_text.assert_awaited_once()
+    markup = target.reply_text.await_args.kwargs["reply_markup"]
+    assert [button.text for button in markup.keyboard[0]] == ["🍽 Меню", "🛒 Корзина"]
+    graph.aupdate_state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_keyboard_offer_delivery_or_marker_failure_does_not_break_catalog_path() -> (
+    None
+):
+    graph = AsyncMock()
+    graph.aget_state.return_value = SimpleNamespace(values={})
+    service = AgentService(graph)
+    target = SimpleNamespace(reply_text=AsyncMock(side_effect=TimedOut("synthetic")))
+
+    await _offer_global_keyboard_before_catalog(service, "keyboard-failure", target)
+    graph.aupdate_state.assert_not_awaited()
+
+    target.reply_text = AsyncMock()
+    service.mark_global_keyboard_offered = AsyncMock(
+        side_effect=RuntimeError("synthetic")
+    )  # type: ignore[method-assign]
+    await _offer_global_keyboard_before_catalog(
+        service, "keyboard-marker-failure", target
+    )
+    target.reply_text.assert_awaited_once()
+
+
+@pytest.mark.parametrize("message", ["Меню", "меню", "МЕНЮ", "мЕнЮ", "  \tМеню  "])
+def test_menu_command_normalization_is_exact_and_case_insensitive(message: str) -> None:
+    assert _normalize_standalone_command(message) == "меню"
+    assert _normalize_standalone_command("покажи меню") != "меню"
+
+
+async def test_casefolded_menu_command_uses_catalog_recovery(monkeypatch) -> None:
+    service, graph = _agent_service()
+    message = SimpleNamespace(text="  мЕнЮ  ", chat_id=111, reply_text=AsyncMock())
+    update = SimpleNamespace(
+        message=message, effective_chat=SimpleNamespace(id=111), update_id=988
+    )
+    catalog = AsyncMock(return_value="delivered")
+    monkeypatch.setattr("app.bot.handlers.run_catalog_update", catalog)
+    context = SimpleNamespace(
+        bot=SimpleNamespace(),
+        application=SimpleNamespace(
+            bot=SimpleNamespace(),
+            bot_data={
+                "agent_service": service,
+                "thread_id_hmac_secret": _HMAC_SECRET,
+                "thread_id_hmac_key_id": "v1",
+                "catalog_menu_factory": lambda: None,
+            },
+        ),
+    )
+
+    await text_message_handler(update, context)
+
+    graph.ainvoke.assert_awaited_once()
+    catalog.assert_awaited_once()
+    assert catalog.await_args.kwargs["recovery_screen"].value == "categories"
+
+
+async def test_explicit_dish_request_opens_existing_catalog_detail(monkeypatch) -> None:
+    dish_id = "11111111-1111-1111-1111-111111111111"
+    service, _ = _agent_service(
+        "Тирамису — 7,00 EUR",
+        last_action="dish_info",
+        last_referenced_dish_id=dish_id,
+        catalog_open_dish_id=dish_id,
+    )
+    message = SimpleNamespace(
+        text="Открой карточку тирамису", chat_id=111, reply_text=AsyncMock()
+    )
+    update = SimpleNamespace(
+        message=message, effective_chat=SimpleNamespace(id=111), update_id=989
+    )
+    catalog = AsyncMock(return_value="delivered")
+    monkeypatch.setattr("app.bot.handlers.run_catalog_update", catalog)
+    context = SimpleNamespace(
+        bot=SimpleNamespace(),
+        application=SimpleNamespace(
+            bot=SimpleNamespace(),
+            bot_data={
+                "agent_service": service,
+                "thread_id_hmac_secret": _HMAC_SECRET,
+                "thread_id_hmac_key_id": "v1",
+                "catalog_menu_factory": lambda: None,
+            },
+        ),
+    )
+
+    await text_message_handler(update, context)
+
+    message.reply_text.assert_not_awaited()
+    catalog.assert_awaited_once()
+    assert catalog.await_args.kwargs["recovery_screen"].value == "dish_detail"
+    assert str(catalog.await_args.kwargs["recovery_dish_id"]) == dish_id
+
+
+async def test_dish_information_keeps_text_without_extra_catalog_message(
+    monkeypatch,
+) -> None:
+    dish_id = "11111111-1111-1111-1111-111111111111"
+    service, _ = _agent_service(
+        "Тирамису стоит 7,00 EUR.",
+        last_action="dish_info",
+        last_referenced_dish_id=dish_id,
+    )
+    message = SimpleNamespace(
+        text="Сколько стоит тирамису?", chat_id=111, reply_text=AsyncMock()
+    )
+    update = SimpleNamespace(
+        message=message, effective_chat=SimpleNamespace(id=111), update_id=990
+    )
+    catalog = AsyncMock(return_value="delivered")
+    monkeypatch.setattr("app.bot.handlers.run_catalog_update", catalog)
+    context = SimpleNamespace(
+        bot=SimpleNamespace(),
+        application=SimpleNamespace(
+            bot=SimpleNamespace(),
+            bot_data={
+                "agent_service": service,
+                "thread_id_hmac_secret": _HMAC_SECRET,
+                "thread_id_hmac_key_id": "v1",
+                "catalog_menu_factory": lambda: None,
+            },
+        ),
+    )
+
+    await text_message_handler(update, context)
+
+    assert message.reply_text.await_args.args == ("Тирамису стоит 7,00 EUR.",)
+    keyboard = message.reply_text.await_args.kwargs["reply_markup"]
+    assert [button.text for button in keyboard.keyboard[0]] == [
+        "🍽 Меню",
+        "🛒 Корзина",
+    ]
+    catalog.assert_not_awaited()
 
 
 async def test_text_message_is_answered_through_agent_service() -> None:
@@ -88,7 +249,7 @@ async def test_text_message_is_answered_through_agent_service() -> None:
 
     await text_message_handler(update, context)
 
-    message.reply_text.assert_awaited_once_with("Ресторан работает до 22:00.")
+    assert message.reply_text.await_args.args == ("Ресторан работает до 22:00.",)
     state = graph.ainvoke.await_args.args[0]
     assert state["user_message"] == "До какого времени вы открыты?"
     assert state["conversation_id"] == conversation_id_for_update(update, _HMAC_SECRET)
@@ -105,7 +266,7 @@ async def test_start_command_behavior_is_unchanged() -> None:
     assert message.reply_text.await_args.args == ("Restaurant AI Agent is running.",)
     assert (
         message.reply_text.await_args.kwargs["reply_markup"].keyboard[0][0].text
-        == "Меню"
+        == "🍽 Меню"
     )
 
 
@@ -128,7 +289,7 @@ async def test_start_command_uses_agent_state_when_service_is_available() -> Non
     assert message.reply_text.await_args.args == ("Подтвержденный заказ сохранен.",)
     assert (
         message.reply_text.await_args.kwargs["reply_markup"].keyboard[0][0].text
-        == "Меню"
+        == "🍽 Меню"
     )
     assert graph.ainvoke.await_args.args[0]["user_message"] == "/start"
 
@@ -631,7 +792,7 @@ async def test_faq_typing_failure_does_not_lose_successful_answer() -> None:
     await text_message_handler(update, context)
 
     bot.send_chat_action.assert_awaited_once()
-    message.reply_text.assert_awaited_once_with("До 22:00.")
+    assert message.reply_text.await_args.args == ("До 22:00.",)
 
 
 async def test_long_faq_refreshes_typing_until_answer(monkeypatch) -> None:

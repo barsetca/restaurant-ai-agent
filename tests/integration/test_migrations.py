@@ -4,6 +4,7 @@ import subprocess
 import sys
 from urllib.parse import urlparse
 
+import psycopg
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
@@ -12,7 +13,6 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.db import models  # noqa: F401
 from app.db.base import Base
-
 
 EXPECTED_TABLES = {
     "menu_items",
@@ -46,10 +46,12 @@ def _test_database_url() -> str:
     return url
 
 
-def _alembic(url: str, revision: str) -> subprocess.CompletedProcess[str]:
+def _alembic(
+    url: str, revision: str, command: str = "upgrade"
+) -> subprocess.CompletedProcess[str]:
     environment = {**os.environ, "DATABASE_URL": url}
     return subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", revision],
+        [sys.executable, "-m", "alembic", command, revision],
         env=environment,
         check=False,
         capture_output=True,
@@ -60,9 +62,50 @@ def _alembic(url: str, revision: str) -> subprocess.CompletedProcess[str]:
 @pytest.mark.integration
 def test_clean_and_repeated_alembic_upgrade() -> None:
     url = _test_database_url()
-    # The dedicated test database must be provisioned empty by the caller.
+    # Prove a clean/repeated head upgrade, then exercise an existing 0002
+    # database and prove that 0003 preserves rows.
+    clean_head = _alembic(url, "head")
+    assert clean_head.returncode == 0, clean_head.stderr
+    at_0002 = _alembic(url, "0002", "downgrade")
+    assert at_0002.returncode == 0, at_0002.stderr
+    at_0002 = _alembic(url, "0002")
+    assert at_0002.returncode == 0, at_0002.stderr
+    sync_url = url.replace("postgresql+asyncpg", "postgresql")
+    with psycopg.connect(sync_url) as connection:
+        connection.execute(
+            """INSERT INTO menu_items
+            (id, source_row_id, name, description, ingredients, allergens, dietary_tags,
+             category, price_minor, currency, available)
+            VALUES (%s, %s, %s, %s, '{}', '{}', '{}', %s, %s, %s, true)
+            ON CONFLICT (id) DO NOTHING""",
+            (
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "migration-a5-row",
+                "Migration dish",
+                "Synthetic",
+                "Test",
+                100,
+                "EUR",
+            ),
+        )
     first = _alembic(url, "head")
     assert first.returncode == 0, first.stderr
+    with psycopg.connect(sync_url) as connection:
+        assert connection.execute(
+            "SELECT image_path FROM menu_items WHERE id = %s",
+            ("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",),
+        ).fetchone() == (None,)
+    downgraded = _alembic(url, "0002", "downgrade")
+    assert downgraded.returncode == 0, downgraded.stderr
+    with psycopg.connect(sync_url) as connection:
+        columns = {
+            row[0]
+            for row in connection.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'menu_items'"
+            )
+        }
+        assert "image_path" not in columns
     repeated = _alembic(url, "head")
     assert repeated.returncode == 0, repeated.stderr
 
@@ -105,6 +148,12 @@ async def _inspect_schema(url: str) -> None:
                 }
                 assert ("confirmation_key",) in order_unique
                 assert ("source_row_id",) in menu_unique
+                menu_columns = {
+                    column["name"]: column
+                    for column in inspector.get_columns("menu_items")
+                }
+                assert menu_columns["image_path"]["nullable"] is True
+                assert menu_columns["image_path"]["type"].length == 255
 
                 check_names = {
                     check["name"]

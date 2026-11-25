@@ -5,7 +5,7 @@
 ## Таблицы
 | Таблица | Основные поля | Ограничения / назначение |
 |---|---|---|
-| `menu_items` | `id`, `source_row_id`, `name`, `description`, `ingredients`, `allergens`, `dietary_tags`, `category`, `price_minor`, `currency`, `available` | Уникальный `source_row_id`, `price_minor >= 0`; явные dietary tags и доступность |
+| `menu_items` | `id`, `source_row_id`, `name`, `description`, `ingredients`, `allergens`, `dietary_tags`, `category`, `price_minor`, `currency`, `available`, `image_path` | Уникальный `source_row_id`, `price_minor >= 0`; optional relative media reference без binary/URL/absolute path |
 | `restaurant_settings` | `key`, `value`, `updated_at` | `key` PK; проверка типов на уровне sync service |
 | `orders` | `id`, `telegram_user_id`, `customer_name`, `phone`, `address`, `requested_at`, `subtotal_minor`, `delivery_fee_minor`, `total_minor`, `currency`, `status`, `confirmation_key`, `calendar_event_id` | Уникальный `confirmation_key`; снимок суммы |
 | `order_items` | `id`, `order_id`, `menu_item_id`, `quantity`, `unit_price_minor`, `line_total_minor`, `name_snapshot` | FK на заказ/блюдо, `quantity > 0`; снимок цены и названия |
@@ -59,6 +59,13 @@ MCP repository использует существующий SQLAlchemy model и
 
 ## Реализация M5
 
+- Migration `0003` добавляет только nullable `menu_items.image_path VARCHAR(255)`; existing rows получают NULL, downgrade удаляет только колонку. Runtime считает значение недоверенным и проверяет его в media resolver, поэтому DB CHECK формата не добавлен.
+- `scripts.seed_dish_images.py` — отдельная ручная команда для 15 stable DEV UUID. Она требует exact явно заданный `APP_ENV=development`, до updates проверяет весь набор и в одной transaction меняет только `image_path`. Скрипт не запускается автоматически. Guard не подтверждает назначение `DATABASE_URL`; проверка target DB остаётся ответственностью разработчика.
+
+M5.2-A5.2-R1 проверил `0002 → 0003`, clean/repeated head upgrade, downgrade/re-upgrade, nullable `image_path`, ORM/schema match, official checkpoint compatibility и DEV image seed на новой isolated PostgreSQL 17 C.UTF-8 БД. Seed доказан idempotent, path-only, row-count preserving и atomic при отсутствии одного required UUID. Рабочая/development БД не использовалась.
+
+M5.2-A5.3-R2 не меняет schema/MCP contracts и не запускает M6 persistence. DEV seed содержит 15 dishes, из которых только duck UUID `b4ff81ab-64ae-5e4b-8d9f-2c0b977eaafe` (`dev-menu-011`) имеет `available=false`; image mapping остаётся `dishes/duck_leg_orange.jpg`. Working DB не изменялась; suite прошёл на isolated PostgreSQL 17 C.UTF-8 test DB.
+
 - Persistent cart table не добавляется. Official checkpoint хранит JSON-safe bounded state: stage, current callback action/revision/optional destructive confirmation ID, canonical `{dish_id, quantity}`, candidates/full pending batch, optional pending destructive action/return stage/session ID, validated contacts, quote/revision, immutable current/archive confirmed snapshots и до 32 processed Telegram updates. Destructive callback data содержит bounded action name, integer draft revision и short opaque session ID без PII; остальные callbacks сохраняют action/revision.
 - M5.2-A2.1 добавляет только optional checkpoint values без DB migration: до 10 FIFO typed semantic events, `last_action` и trusted public `last_referenced_dish_name` до 80 символов. Raw user/assistant messages, contacts, IDs, callback/session payload, quote/confirmed bodies и replay responses не копируются в semantic history или LLM context. Старые checkpoints без этих keys читаются с empty defaults.
 - M5.2-A2.2 не меняет PostgreSQL/Alembic schema: составной cart plan и вложенные resolved dish IDs сохраняются в существующем JSON-safe `action_proposal`/`pending_batch`. После полной resolution/validation весь итоговый cart возвращается одним terminal graph update; отдельных writes на каждую операцию нет. Official saver может восстановить terminal pending write целиком при сбое финального checkpoint, поэтому наблюдаемое cart state остается old-or-complete, но не частичным.
@@ -85,3 +92,11 @@ MCP repository использует существующий SQLAlchemy model и
 
 ## Нерешенные вопросы
 Жизненный цикл статусов заказа и Calendar, схема M6 persistence/idempotency, а также retention/pruning checkpoint history с PII. Решать в соответствующем milestone и отражать в `DECISIONS.md`.
+
+## DEV-only exact thread reset (D33)
+
+Официальный `langgraph-checkpoint-postgres 3.2.1` при `aprune([thread_id], strategy="delete")` выполняет `DELETE` последовательно для `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` внутри одного `psycopg` transaction context. Успешный выход выполняет commit, исключение — rollback. Fault-injection integration test вызывает PostgreSQL exception после первого `DELETE` и подтверждает сохранение всех трёх наборов строк.
+
+Reset не затрагивает `checkpoint_migrations`, `conversation_state`, `menu_items`, `restaurant_settings`, `orders`, `order_items` и `calendar_jobs`. `status` выполняет только `SELECT`, сообщает `current_database()` и counts; confirmed snapshots считаются только через штатно десериализованный latest checkpoint official saver. При невозможности безопасного чтения возвращается `unknown`, а не `0`. Production retention/pruning остаётся задачей M6/D34.
+
+R4.2 schema не меняет. В JSON-safe LangGraph state pristine catalog thread теперь явно получает `draft_revision=0` в том же catalog checkpoint, что и первый pending UI/replay transition. Это canonical initial value, не business mutation и не migration; navigation сохраняет 0, первая mutation сохраняет 1. Existing explicit invalid revision не исправляется автоматически.

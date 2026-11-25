@@ -625,7 +625,11 @@ async def test_foreign_chat_and_malformed_summary_callbacks_are_not_authorized()
     assert foreign_message.reply_text.await_args.args[0] == (
         "Эта кнопка устарела. Используйте действия из последнего сообщения."
     )
-    assert foreign_message.reply_text.await_args.kwargs.get("reply_markup") is None
+    foreign_markup = foreign_message.reply_text.await_args.kwargs["reply_markup"]
+    assert [button.text for button in foreign_markup.keyboard[0]] == [
+        "🍽 Меню",
+        "🛒 Корзина",
+    ]
 
     forged_update, forged_message = callback_update(
         "order:recover_stale_summary:3:sessionA0001", update_id=107
