@@ -11,12 +11,14 @@ class AgentState(TypedDict, total=False):
     response: str
     error_code: str | None
     conversation_id: str | None
+    telegram_user_id: int | None
     turn_count: int
     update_id: int | None
     callback_action: str | None
     callback_revision: int | None
     callback_confirmation_id: str | None
     checkout_session_id: str | None
+    checkout_owner_user_id: int | None
     checkout_suspended: bool
     checkout_return_stage: str | None
     checkout_suspend_mode: str | None
@@ -42,6 +44,9 @@ class AgentState(TypedDict, total=False):
     draft_revision: int
     confirmed_order: dict[str, Any] | None
     confirmed_order_archive: list[dict[str, Any]]
+    placement_confirmation_key: str | None
+    placement_reconciliation_pending: bool
+    durable_order_reference: dict[str, str] | None
     recent_interactions: list[dict[str, Any]]
     last_action: str | None
     last_referenced_dish_name: str | None

@@ -104,7 +104,7 @@ class CalendarJob(Base):
     __tablename__ = "calendar_jobs"
     __table_args__ = (
         CheckConstraint("attempt_count >= 0", name="ck_calendar_jobs_attempt_count_nonnegative"),
-        Index("ix_calendar_jobs_order_id", "order_id"),
+        UniqueConstraint("order_id", name="uq_calendar_jobs_order_id"),
         Index("ix_calendar_jobs_status_next_attempt", "status", "next_attempt_at"),
     )
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)

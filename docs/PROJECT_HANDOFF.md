@@ -1,12 +1,58 @@
 # Project Handoff — контекст для нового чата
 
+## M6 accepted handoff — 2026-11-26
+
+M1–M6 are **ACCEPTED / OWNER VERIFIED** under D78 / ADR-048; M7 is **NOT STARTED**. Final schema is Alembic `0004`. Owner reports post-fix 624 unit PASS + 20 isolated PostgreSQL/Qdrant integration PASS (644 total, no failed/skipped, 17 accepted existing PTB warnings) and LIVE 45/45 PASS. Compose, migration, backend rebuild/recreate and Calendar runtime were owner verified; Codex did not run those environment checks.
+
+Accepted M6 functionality: durable SERIALIZABLE order placement with immutable order/items snapshots, stable confirmation-key reconciliation including D76 unknown-outcome checkpoint protection, and one-job-per-order Google Calendar delivery with stable event ID, recovery/manual retry and D77 exception for interrupted recovery beyond the normal five API attempts.
+
+Accepted limitations remain: single instance only; historical checkpoint PII retention/pruning deferred; no async Telegram status notification; FEATURE-01/02 backlog; ambiguous free-text PII residual risk; QA-35 formatting debt and accepted 17 PTB warnings. The only permitted next scope is M7 design followed by explicit owner approval; do not implement M7 automatically.
+
+## Historical M6.3-B handoff — 2026-11-26
+
+M6 is **not accepted**. D76/D77 are implemented; owner final regression and acceptance remain required. Pre-fix owner evidence is strong but must not be relabelled post-fix: LIVE 38/38 PASS, unit 622 PASS/17 warnings/5.80s, integration 20 PASS, QA-38/39 closed.
+
+D76 adds checkpoint boolean `placement_reconciliation_pending`. Unknown placement retains original confirmation key, persisted quote/contact snapshot and owner/session binding. Except explicit confirm, checkout/new-order actions are rejected without state mutation. Confirm uses the original snapshot/key directly with `OrderPlacementService` before current price/fee/slot checks; `placed` clears checkout normally, while known absence resumes current authoritative reconfirmation. Targeted unit proof covers changed price/fee/invalid slot, new-order block and checkpoint restart reconciliation.
+
+D77 clarifies the existing worker: normal API errors retain max five attempts, while interrupted processing or DB finalization recovery can process the same job after attempt five, with unchanged stable event ID/ownership guard. `tests/integration/test_m6_calendar_postgres.py` now explicitly covers DB-finalization recovery from attempt five to success at attempt six, but was not run in this iteration because no isolated PostgreSQL was configured.
+
+Owner next: execute the exact post-fix targeted commands in report 091, then full unit/integration regression and final acceptance review. No real environment action was taken by Codex.
+
+## M6.2 current handoff — 2026-11-26
+
+M1–M5 remain **ACCEPTED**. M6.1 is implemented/targeted-pass. M6.2 is **IMPLEMENTED / TARGETED AUTOMATED VERIFIED / OWNER ACCEPTANCE PENDING**; M6.3 and M7 are not started. Baseline is local 088 M6.1 implementation.
+
+When `GOOGLE_CALENDAR_ENABLED=true`, FastAPI lifespan owns one `CalendarWorker`. It polls every 5 seconds, atomically claims one due job as `processing`, commits before Google HTTP, and uses `asyncio.to_thread` around the bounded 15-second `AuthorizedSession` REST call. Startup recovers all unfinished `processing` rows. There is no distributed lease: the approved single-instance deployment and one worker task serialize processing.
+
+Event data comes only from immutable order/order-item rows. ID is deterministic `ord<order UUID hex>`; private `durableOrderId` proves ownership. Create conflict or ambiguous timeout performs GET by that ID. Matching event is success, missing event may be recreated with the same ID, and ownership mismatch fails without overwrite. Successful DB finalization atomically writes event ID, `orders.placed`, and `calendar_jobs.succeeded`; a DB finalization failure requeues the same job, whose next pass reconciles the stable event.
+
+Automatic attempts are capped at five, with retry waits 30s/2m/10m/30m. Permanent config/auth/permission/data failures stop early; safe `last_error` never stores payloads. Operator retry is exactly `python -m scripts.retry_calendar_job <ORDER_UUID>` and only resets the existing failed job. Disabled Calendar starts no worker and leaves jobs pending.
+
+Required owner setup before M6.3: keep credentials outside Git, set `GOOGLE_CREDENTIALS_PATH`, `GOOGLE_CALENDAR_ID`, and `GOOGLE_CALENDAR_ENABLED=true`, then recreate/restart only when the owner chooses to run LIVE acceptance. Owner already confirmed CREATE 200 / READ 200 / DELETE 204 from the existing backend. No additional credential diagnosis is needed. Full regression and Calendar/Telegram LIVE remain M6.3 work.
+
+Targeted evidence: Calendar/config/lifespan unit 30 PASS; directly affected unit regression 153 PASS; isolated PostgreSQL migration/M6.1/M6.2 4 PASS; scoped quality PASS. Working backend, DB, Calendar, `.env`, Telegram, and user data were untouched. Residual risks: single-instance only; historical checkpoint PII retention; no async Telegram status notification/history; permanent failed jobs require explicit CLI retry.
+
+## Historical M6.1 handoff — 2026-11-26
+
+M1–M5 remain **ACCEPTED**. M6.1 is **IMPLEMENTED / TARGETED AUTOMATED VERIFICATION PASS / OWNER REVIEW PENDING**. M6.2 and M7 are **NOT STARTED**. Baseline was clean `ead6416935b284d47242e92041d5f6f05dc3c920` / snapshot 087.
+
+`OrderDialog` receives `OrderPlacementService` only in the real application wiring. A stable `placement_confirmation_key` and `checkout_owner_user_id` are checkpointed with the current summary before any business write. Explicit valid confirmation runs one `SERIALIZABLE` PostgreSQL transaction: lock menu/settings rows, validate owner/contacts/availability/current amounts/current delivery slot, insert `orders(calendar_pending)`, immutable `order_items`, and one `calendar_jobs(pending)`, then commit. Migration `0004` makes `calendar_jobs.order_id` unique. MCP contracts remain read-only.
+
+Duplicate update/confirmation and checkpoint-after-commit failure reconcile by confirmation key. Existing order recognition checks Telegram owner and the immutable snapshot and deliberately does not require current price/availability/slot. Unknown commit outcome is reported as unknown and reuses the same key; no false success is emitted. Successful placement clears cart/current contacts/quote/full confirmation state, stores only `{order_id, confirmation_key}`, invalidates old actions, and allows another order without the legacy five-snapshot block. Legacy confirmed snapshots are never auto-placed.
+
+Automated evidence: affected unit 341 PASS; focused unit 140 PASS; isolated PostgreSQL migration/placement 3 PASS; real isolated M5 MCP/checkpoint regression 1 PASS; scoped quality checks PASS. The disposable PostgreSQL cluster was under `/tmp`; working DB/backend/Telegram were untouched. Full regression and Telegram LIVE remain M6.3/owner work. M6.2 must implement only D67/D68/D70/D71 Calendar scope; do not add M7, FEATURE-01/02, pruning, distributed locks or new PII services.
+
+Historical checkpoint PII remains a documented residual risk. Current checkpoint minimization is implemented, but no claim of complete PII deletion is allowed.
+
+## Historical accepted M5 baseline
+
 ## M5 final accepted baseline — 2026-11-26
 
 M5 is **ACCEPTED / COMPLETED** under owner decision D61. M5.2-A5 is **ACCEPTED / OWNER LIVE VERIFIED WITH APPROVED MVP LIMITATIONS**. The accepted functional baseline is R5.3; its source is committed with the closure documentation, and the external accepted artifacts are report/snapshot 087 in `history/`. M6 and M7 are **NOT STARTED**. The next permitted activity is M6 architecture and implementation planning, not automatic implementation.
 
 Current accepted functionality: one FastAPI/Telegram/LangGraph backend uses an isolated stdio MCP menu process; PostgreSQL is runtime authority for menu/settings; Qdrant serves FAQ retrieval. Catalog categories/pagination, authoritative dish cards with JPEG/PNG photo and safe text fallback, persistent Menu/Cart navigation, semantic dish/property requests, cart controls, deterministic contact collection, delivery-time selection, explicit confirmation, suspension/resume/cancel, stale-callback and replay guards, restart recovery and first mutation in a fresh conversation are in scope. LLM output is a bounded intent proposal only; authoritative dish IDs, facts, prices, cart mutations, checkout stages and confirmations remain backend-owned.
 
-M5 boundary is strict: confirmation stores a checkpoint `confirmed_order` snapshot and retains the cart; it does not place an order and never writes `orders`, `order_items`, or `calendar_jobs`. At most five current/archive confirmed snapshots are retained per thread. Actual placement, business order lifecycle, Calendar/outbox/idempotency and checkpoint lifecycle decisions belong to later milestones. Existing ADRs, especially D53–D61, remain mandatory.
+Historical M5 boundary was strict: confirmation stored a checkpoint `confirmed_order` snapshot and retained the cart; it did not place an order. M6.1 now supersedes that runtime boundary only for a new current explicit confirmation. Existing legacy snapshots retain no automatic placement authority. Existing ADRs, especially D53–D61, remain mandatory.
 
 Final evidence is inherited from R5.3, not rerun for closure: 115 targeted unit PASS inside 605 full unit PASS (17 known PTB warnings); isolated PostgreSQL 17 C.UTF-8 integration 15 PASS; Qdrant 3 SKIP because `TEST_QDRANT_URL` was unset; scoped quality/configuration checks PASS. OWNER LIVE R5.3: semantic opening 17/18 and suspended checkout controls 26/26 PASS. Historical R5.2 PARTIAL results are retained as historical, with later fixes/retests providing closure.
 

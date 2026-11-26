@@ -53,6 +53,7 @@ from app.orders.intent import (
     deterministic_intent,
     safe_extract,
 )
+from app.orders.placement import OrderPlacementService
 from app.orders.settings import OrderSettingsError, OrderSettingsRepository
 
 logger = logging.getLogger(__name__)
@@ -575,6 +576,7 @@ def _empty_draft_changes(state: dict[str, Any]) -> dict[str, Any]:
         "pending_destructive_action": None,
         "pending_clarification": None,
         "checkout_session_id": None,
+        "checkout_owner_user_id": None,
         "checkout_suspended": False,
         "checkout_return_stage": None,
         "checkout_suspend_mode": None,
@@ -588,6 +590,7 @@ def _empty_draft_changes(state: dict[str, Any]) -> dict[str, Any]:
         "candidates": [],
         "draft_revision": int(state.get("draft_revision", 0)) + 1,
         "order_stage": "idle",
+        "placement_reconciliation_pending": False,
         "last_referenced_dish_id": None,
         "last_referenced_dish_name": None,
     }
@@ -692,12 +695,14 @@ class OrderDialog:
         intent_extractor: OrderIntentExtractor | None,
         *,
         now: Callable[[], datetime] | None = None,
+        placement_service: OrderPlacementService | None = None,
     ) -> None:
         self._menu_factory = menu_factory
         self._settings = settings_repository
         self._intent_extractor = intent_extractor
         self._context_builder = ContextBuilder()
         self._now = now or (lambda: datetime.now(MADRID))
+        self._placement = placement_service
 
     async def classify(
         self, state: dict[str, Any]
@@ -1085,6 +1090,17 @@ class OrderDialog:
             return await self._handle_candidate_choice(state)
 
         action = proposal.action
+        if (
+            state.get("placement_reconciliation_pending") is True
+            and action != "confirm"
+        ):
+            return {
+                "response": (
+                    "Результат сохранения заказа ещё проверяется. Повторите "
+                    "подтверждение; новый заказ и изменения пока недоступны."
+                ),
+                "error_code": "placement_reconciliation_pending",
+            }
         if action == "start":
             return self._start_response(state)
         if action in _CLARIFICATION_CALLBACK_ACTIONS:
@@ -2139,22 +2155,19 @@ class OrderDialog:
 
     @staticmethod
     def _start_new_order(state: dict[str, Any]) -> dict[str, Any]:
+        if state.get("placement_reconciliation_pending") is True:
+            return {
+                "response": (
+                    "Результат сохранения заказа ещё проверяется. Повторите "
+                    "подтверждение; новый заказ пока недоступен."
+                ),
+                "error_code": "placement_reconciliation_pending",
+            }
         archive = [
             ConfirmedOrder.model_validate(item).model_dump(mode="json")
             for item in state.get("confirmed_order_archive", [])
         ]
         current_data = state.get("confirmed_order")
-        if (
-            len(archive) + (1 if current_data is not None else 0)
-            >= MAX_CONFIRMED_SNAPSHOTS
-        ):
-            return {
-                "response": (
-                    "Сохранено максимальное число подтвержденных заказов (5). "
-                    "Новый заказ пока нельзя начать без удаления сохраненных снимков."
-                ),
-                "error_code": "confirmed_archive_full",
-            }
         if current_data is not None:
             current = ConfirmedOrder.model_validate(current_data).model_dump(
                 mode="json"
@@ -2164,6 +2177,7 @@ class OrderDialog:
                 or archive[-1]["confirmation_key"] != current["confirmation_key"]
             ):
                 archive.append(current)
+        archive = archive[-MAX_CONFIRMED_SNAPSHOTS:]
         changes = _empty_draft_changes(state)
         changes.update(
             confirmed_order=None,
@@ -2903,8 +2917,26 @@ class OrderDialog:
             draft_revision=revision,
             fingerprint=_quote_fingerprint(quote, delivery_fee, revision),
         )
+        previous_snapshot = state.get("quote_snapshot")
+        previous_key = state.get("placement_confirmation_key")
+        keep_key = False
+        if isinstance(previous_snapshot, dict) and isinstance(previous_key, str):
+            try:
+                prior = QuoteSnapshot.model_validate(previous_snapshot)
+                keep_key = (
+                    prior.fingerprint == snapshot.fingerprint
+                    and prior.draft_revision == snapshot.draft_revision
+                    and bool(re.fullmatch(r"[0-9a-f]{32}", previous_key))
+                )
+            except ValidationError:
+                pass
         return {
             "quote_snapshot": snapshot.model_dump(mode="json"),
+            "placement_confirmation_key": previous_key if keep_key else uuid4().hex,
+            "placement_reconciliation_pending": False,
+            "checkout_owner_user_id": state.get("checkout_owner_user_id")
+            if isinstance(state.get("checkout_owner_user_id"), int)
+            else state.get("telegram_user_id"),
             "checkout_session_id": None,
             "checkout_suspended": False,
             "checkout_return_stage": None,
@@ -2925,7 +2957,39 @@ class OrderDialog:
                 "response": "Сначала завершите оформление и проверьте итоговую сводку.",
                 "error_code": "confirmation_not_ready",
             }
+        if state.get("placement_reconciliation_pending") is True:
+            return await self._reconcile_pending_placement(state)
         contacts = _contacts_from_state(state)
+        if (
+            contacts.customer_name is None
+            or _validate_name(contacts.customer_name) != contacts.customer_name
+        ):
+            return {
+                "order_stage": "collecting_name",
+                "quote_snapshot": None,
+                "summary_session_id": None,
+                "response": "Укажите имя получателя ещё раз.",
+                "error_code": "invalid_contact",
+            }
+        if contacts.phone is None or _validate_phone(contacts.phone) != contacts.phone:
+            return {
+                "order_stage": "collecting_phone",
+                "quote_snapshot": None,
+                "summary_session_id": None,
+                "response": "Укажите номер телефона ещё раз.",
+                "error_code": "invalid_contact",
+            }
+        if (
+            contacts.address is None
+            or _validate_address(contacts.address) != contacts.address
+        ):
+            return {
+                "order_stage": "collecting_address",
+                "quote_snapshot": None,
+                "summary_session_id": None,
+                "response": "Укажите адрес доставки ещё раз.",
+                "error_code": "invalid_contact",
+            }
         delivery = await self._settings.get_delivery_settings()
         if not is_delivery_slot_available(contacts.requested_at, self._now(), delivery):
             return self._replacement_time_changes(state, delivery)
@@ -2942,15 +3006,111 @@ class OrderDialog:
             revised["draft_revision"] = revised_state["draft_revision"]
             revised["response"] += "\nДанные изменились — подтвердите еще раз."
             return revised
+        confirmation_key = state.get("placement_confirmation_key")
+        if not isinstance(confirmation_key, str) or not re.fullmatch(
+            r"[0-9a-f]{32}", confirmation_key
+        ):
+            refreshed["response"] += (
+                "\nПодтверждение обновлено — проверьте итог и подтвердите ещё раз."
+            )
+            return refreshed
         confirmed = ConfirmedOrder(
             **current.model_dump(),
             customer_name=contacts.customer_name or "",
             phone=contacts.phone or "",
             address=contacts.address or "",
             requested_at=contacts.requested_at,
-            confirmation_key=uuid4().hex,
+            confirmation_key=confirmation_key,
             confirmed_at=datetime.now(ZoneInfo("UTC")).isoformat(),
         )
+        if self._placement is not None:
+            telegram_user_id = state.get("telegram_user_id")
+            if not isinstance(telegram_user_id, int):
+                return {
+                    "response": "Не удалось подтвердить владельца заказа. Оформление не выполнено.",
+                    "error_code": "placement_owner_missing",
+                }
+            checkout_owner_user_id = state.get("checkout_owner_user_id")
+            if not isinstance(checkout_owner_user_id, int):
+                refreshed["response"] += (
+                    "\nПодтверждение владельца обновлено — подтвердите заказ ещё раз."
+                )
+                return refreshed
+            if checkout_owner_user_id != telegram_user_id:
+                return {
+                    "response": "Эта кнопка принадлежит другому пользователю.",
+                    "error_code": "foreign_checkout_callback",
+                }
+            placement = await self._placement.place(
+                confirmed,
+                telegram_user_id=telegram_user_id,
+                now=self._now(),
+            )
+            if placement.outcome == "reconfirmation_required":
+                revised_state = dict(state)
+                revised_state["draft_revision"] = (
+                    int(state.get("draft_revision", 0)) + 1
+                )
+                revised = await self._prepare_quote(revised_state, contacts)
+                revised["draft_revision"] = revised_state["draft_revision"]
+                revised["response"] += "\nДанные изменились — подтвердите ещё раз."
+                return revised
+            if placement.outcome == "item_unavailable":
+                changes = _invalidated(state)
+                changes.update(
+                    order_stage="editing_cart",
+                    summary_session_id=None,
+                    response=(
+                        "Одна из позиций больше недоступна. Исправьте корзину, "
+                        "затем снова откройте итог заказа."
+                    ),
+                    error_code="item_unavailable",
+                )
+                return changes
+            if placement.outcome == "delivery_slot_invalid":
+                return self._replacement_time_changes(state, delivery)
+            if placement.outcome == "retryable_failure":
+                return {
+                    "response": (
+                        "Заказ не сохранён. Данные и корзина сохранены — можно "
+                        "безопасно повторить подтверждение."
+                    ),
+                    "error_code": "placement_failed",
+                }
+            if placement.outcome == "unknown":
+                return {
+                    "placement_reconciliation_pending": True,
+                    "response": (
+                        "Результат сохранения заказа пока не удалось определить. "
+                        "Не оформляйте заказ заново; повторите это подтверждение для проверки."
+                    ),
+                    "error_code": "placement_outcome_unknown",
+                }
+            if placement.outcome in {"ownership_mismatch", "snapshot_mismatch"}:
+                return {
+                    "response": "Подтверждение заказа не прошло проверку. Новый заказ не создан.",
+                    "error_code": "placement_reconciliation_mismatch",
+                }
+            if placement.order_id is None:
+                return {"response": SAFE_ORDER_ERROR, "error_code": "placement_error"}
+            changes = _empty_draft_changes(state)
+            changes.update(
+                confirmed_order=None,
+                durable_order_reference={
+                    "order_id": str(placement.order_id),
+                    "confirmation_key": confirmation_key,
+                },
+                placement_confirmation_key=None,
+                placement_reconciliation_pending=False,
+                recent_interactions=[],
+                last_action=None,
+                response=(
+                    f"Заказ № {placement.order_id} сохранён. Передача заказа ресторану "
+                    "ожидает завершения. Повторно оформлять заказ не нужно."
+                ),
+                error_code=None,
+            )
+            return changes
         archive = state.get("confirmed_order_archive")
         confirmed_count = (len(archive) if isinstance(archive, list) else 0) + 1
         response = CONFIRMED_MESSAGE
@@ -2965,4 +3125,112 @@ class OrderDialog:
             "order_stage": "confirmed",
             "response": response,
             "error_code": None,
+        }
+
+    async def _reconcile_pending_placement(
+        self, state: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Retry the durable key before recalculating a current checkout quote."""
+        if self._placement is None:
+            return {"response": SAFE_ORDER_ERROR, "error_code": "placement_error"}
+        try:
+            quote = QuoteSnapshot.model_validate(state.get("quote_snapshot"))
+            contacts = _contacts_from_state(state)
+        except ValidationError:
+            return {
+                "response": SAFE_ORDER_ERROR,
+                "error_code": "placement_reconciliation_invalid",
+            }
+        confirmation_key = state.get("placement_confirmation_key")
+        telegram_user_id = state.get("telegram_user_id")
+        checkout_owner_user_id = state.get("checkout_owner_user_id")
+        if (
+            not isinstance(confirmation_key, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", confirmation_key)
+            or not isinstance(telegram_user_id, int)
+            or checkout_owner_user_id != telegram_user_id
+        ):
+            return {
+                "response": "Подтверждение заказа не прошло проверку. Новый заказ не создан.",
+                "error_code": "placement_reconciliation_mismatch",
+            }
+        confirmed = ConfirmedOrder(
+            **quote.model_dump(),
+            customer_name=contacts.customer_name or "",
+            phone=contacts.phone or "",
+            address=contacts.address or "",
+            requested_at=contacts.requested_at,
+            confirmation_key=confirmation_key,
+            confirmed_at=datetime.now(ZoneInfo("UTC")).isoformat(),
+        )
+        placement = await self._placement.place(
+            confirmed, telegram_user_id=telegram_user_id, now=self._now()
+        )
+        if placement.outcome == "unknown":
+            return {
+                "placement_reconciliation_pending": True,
+                "response": (
+                    "Результат сохранения заказа пока не удалось определить. "
+                    "Не оформляйте заказ заново; повторите это подтверждение для проверки."
+                ),
+                "error_code": "placement_outcome_unknown",
+            }
+        if placement.outcome == "placed" and placement.order_id is not None:
+            changes = _empty_draft_changes(state)
+            changes.update(
+                confirmed_order=None,
+                durable_order_reference={
+                    "order_id": str(placement.order_id),
+                    "confirmation_key": confirmation_key,
+                },
+                placement_confirmation_key=None,
+                placement_reconciliation_pending=False,
+                recent_interactions=[],
+                last_action=None,
+                response=(
+                    f"Заказ № {placement.order_id} сохранён. Передача заказа ресторану "
+                    "ожидает завершения. Повторно оформлять заказ не нужно."
+                ),
+                error_code=None,
+            )
+            return changes
+        if placement.outcome == "reconfirmation_required":
+            revised_state = dict(state)
+            revised_state["placement_reconciliation_pending"] = False
+            revised_state["draft_revision"] = int(state.get("draft_revision", 0)) + 1
+            revised = await self._prepare_quote(revised_state, contacts)
+            revised["draft_revision"] = revised_state["draft_revision"]
+            revised["response"] += "\nДанные изменились — подтвердите еще раз."
+            return revised
+        if placement.outcome == "item_unavailable":
+            changes = _invalidated(state)
+            changes.update(
+                placement_reconciliation_pending=False,
+                order_stage="editing_cart",
+                summary_session_id=None,
+                response=(
+                    "Одна из позиций больше недоступна. Исправьте корзину, "
+                    "затем снова откройте итог заказа."
+                ),
+                error_code="item_unavailable",
+            )
+            return changes
+        if placement.outcome == "delivery_slot_invalid":
+            delivery = await self._settings.get_delivery_settings()
+            replacement = self._replacement_time_changes(state, delivery)
+            replacement["placement_reconciliation_pending"] = False
+            return replacement
+        if placement.outcome == "retryable_failure":
+            return {
+                "placement_reconciliation_pending": False,
+                "response": (
+                    "Заказ не сохранён. Данные и корзина сохранены — можно "
+                    "безопасно повторить подтверждение."
+                ),
+                "error_code": "placement_failed",
+            }
+        return {
+            "placement_reconciliation_pending": False,
+            "response": "Подтверждение заказа не прошло проверку. Новый заказ не создан.",
+            "error_code": "placement_reconciliation_mismatch",
         }

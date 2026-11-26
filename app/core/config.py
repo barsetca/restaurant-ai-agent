@@ -32,7 +32,10 @@ class Settings(BaseSettings):
     openai_embedding_dimensions: int = Field(default=1536, gt=0)
     google_sheets_spreadsheet_id: str | None = None
     google_credentials_path: str | None = None
+    google_calendar_enabled: bool = False
     google_calendar_id: str | None = None
+    google_calendar_http_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
+    google_calendar_poll_interval_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection: str = "faq"
     faq_retrieval_top_k: int = Field(default=4, ge=1, le=10)
@@ -56,7 +59,9 @@ class Settings(BaseSettings):
         if not self.database_url:
             raise ValueError("DATABASE_URL is required")
         if self.telegram_enabled and not self.telegram_bot_token:
-            raise ValueError("TELEGRAM_BOT_TOKEN is required when TELEGRAM_ENABLED=true")
+            raise ValueError(
+                "TELEGRAM_BOT_TOKEN is required when TELEGRAM_ENABLED=true"
+            )
         if self.telegram_enabled and (
             not self.thread_id_hmac_secret or len(self.thread_id_hmac_secret) < 32
         ):
@@ -65,7 +70,9 @@ class Settings(BaseSettings):
                 "when TELEGRAM_ENABLED=true"
             )
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", self.thread_id_hmac_key_id):
-            raise ValueError("THREAD_ID_HMAC_KEY_ID must be a safe 1-32 character identifier")
+            raise ValueError(
+                "THREAD_ID_HMAC_KEY_ID must be a safe 1-32 character identifier"
+            )
         if self.faq_enabled:
             missing = [
                 name
@@ -79,6 +86,19 @@ class Settings(BaseSettings):
             ]
             if missing:
                 raise ValueError(f"FAQ_ENABLED=true requires: {', '.join(missing)}")
+        if self.google_calendar_enabled:
+            missing = [
+                name
+                for name, value in (
+                    ("GOOGLE_CREDENTIALS_PATH", self.google_credentials_path),
+                    ("GOOGLE_CALENDAR_ID", self.google_calendar_id),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(
+                    "GOOGLE_CALENDAR_ENABLED=true requires: " + ", ".join(missing)
+                )
         return self
 
 

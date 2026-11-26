@@ -243,3 +243,41 @@ UX-A5-04: prompt clarification, not a new parser or keyword classifier, makes a 
 Владелец подтвердил D61 без замечаний: принять M5.2-A5 на основании реализации R5.3, snapshot 086, автоматической регрессии и targeted OWNER LIVE acceptance; завершить milestone M5; закрыть UX-A5-16 как `CLOSED / OWNER LIVE VERIFIED`; принять UX-A5-04 как `PARTIALLY FIXED / ACCEPTED MVP LIMITATION / LOW`; сохранить остальные согласованные замечания и технические риски в backlog. Дополнительные функциональные исправления M5, повторная полная automated regression и повторная Telegram LIVE regression не требуются без объективной необходимости.
 
 Финальная граница M5 не меняется: подтверждение сохраняет checkpoint `confirmed_order`, но не создаёт `orders`, `order_items` или `calendar_jobs` и не является фактическим размещением заказа. Остаются обязательными для будущей работы checkpoint retention/pruning, multi-instance locking, остаточный риск неоднозначного free-text PII, неоднозначная доставка/видимость Telegram keyboard и непроверенная в R5.3 Qdrant integration. Следующий этап — только проектирование M6; новых архитектурных или продуктовых решений для M6 этим решением не принимается.
+
+## ADR-046 / D62–D75 — M6 design and durable placement
+
+**Дата:** 2026-11-26. **Статус:** OWNER APPROVED / IMPLEMENTED / ACCEPTED (D78).**
+
+- **D62:** M6 разделён на M6.1 Order Placement, M6.2 Google Calendar Integration и M6.3 Final Acceptance; M5/M7 не расширяются.
+- **D63:** успешный commit `orders` + `order_items` + `calendar_jobs` является фактическим оформлением; Calendar выполняется отдельно.
+- **D64:** authoritative menu/settings validation и inserts выполняются одной business transaction; MCP остаётся read-only.
+- **D65:** stable confirmation key сохраняется до первой business attempt; DB uniqueness и reconciliation связывают business DB с checkpoint.
+- **D66:** на заказ существует одна Calendar job; retry будущего M6.2 обновляет её.
+- **D67:** Calendar worker работает внутри FastAPI lifespan без отдельного сервиса — M6.2.
+- **D68:** Google-compatible stable event ID строится из `order.id`, ambiguous outcome сверяется с Calendar — M6.2.
+- **D69:** M6.1 создаёт order `calendar_pending` и job `pending`; будущие состояния — order `placed`, jobs `processing/succeeded/failed`.
+- **D70:** пять automatic Calendar attempts с увеличивающимися интервалами и safe manual CLI retry — M6.2.
+- **D71:** event содержит номер, contacts, items и суммы; start=`requested_at`, duration 30 minutes, без guests/invitations — M6.2.
+- **D72:** только подтверждённый business commit очищает cart/current checkout PII и сообщает, что передача ресторану ожидает завершения; новый заказ сразу разрешён.
+- **D73:** limit пяти legacy confirmed snapshots не блокирует новые durable orders; legacy snapshots автоматически не размещаются.
+- **D74:** latest checkpoint после placement содержит minimal durable reference, но historical versions могут хранить PII; production pruning отложен, полного удаления PII не заявляется.
+- **D75:** QA-34 исправляется в M6.1; M6 acceptance остаётся ограниченной, M5 не переоткрывается.
+
+Реализация использует существующие business tables и один новый schema invariant — unique `calendar_jobs.order_id`. LLM не получает placement/write/total/confirmation authority. D53–D60 сохраняются: persisted contacts не входят в semantic context/embeddings/FAQ, PII и secrets не логируются; приоритет — простой работающий MVP без speculative infrastructure.
+
+## ADR-047 / D76–D77 — M6 final safety corrections
+
+**Дата:** 2026-11-26. **Статус:** OWNER APPROVED / IMPLEMENTED / ACCEPTED (D78).**
+
+- **D76 Placement Reconciliation Safety:** если commit outcome остаётся unknown, checkpoint сохраняет original `placement_confirmation_key`, immutable quote/contact snapshot и `placement_reconciliation_pending`. До повторного explicit confirm блокируются new order и checkout mutations. Повторный confirm вызывает existing placement service с original snapshot/key до current menu price, fee или delivery-slot validation. Reconciled existing order завершается без нового INSERT; при надёжно установленном absence обычная authoritative validation/reconfirmation policy возобновляется.
+- **D77 Calendar Recovery Exception:** D70 limit пяти применяется к normal Calendar API errors. Interrupted `processing` recovery и DB-finalization recovery могут снова обработать existing job после пятой попытки только со stable event ID и ownership reconciliation. Это не создаёт normal infinite retries, новую job или новый event ID.
+
+Новая schema, dependency, service или distributed mechanism не вводятся. Owner/session binding, immutable snapshots, one-job-per-order, manual retry и safe logging сохраняются.
+
+## ADR-048 / D78 — M6 Final Owner Acceptance
+
+**Дата:** 2026-11-26. **Статус: ACCEPTED BY OWNER.**
+
+Владелец принял M6: D62–D77 реализованы в согласованном MVP scope; M1–M6 ACCEPTED, M7 NOT STARTED. Final post-fix evidence, предоставленное владельцем: 624 unit PASS, 20 isolated PostgreSQL/Qdrant integration PASS, всего 644 PASS без failed/skipped; 17 existing PTB warnings accepted. Owner LIVE acceptance: 45/45 PASS (38 до M6.3-B и 7 post-fix), Google API CREATE 200 / READ 200 / DELETE 204, Compose PASS, migration `0004` applied, backend rebuild/recreate PASS.
+
+QA-34, QA-36–QA-40 closed; QA-35 remains deferred baseline formatting debt under D60. Accepted limitations: single-instance worker, historical checkpoint PII retention/pruning, no asynchronous Telegram Calendar-status notifications, FEATURE-01/02 backlog, ambiguous free-text PII residual risk, accepted PTB warnings and D77 recovery exception. Следующий шаг — только M7 design и owner approval до implementation.

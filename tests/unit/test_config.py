@@ -61,6 +61,28 @@ def test_faq_configuration_is_validated_when_enabled() -> None:
         Settings(_env_file=None, faq_enabled=True, openai_api_key=None)
 
 
+def test_calendar_configuration_is_disabled_by_default_and_validated_when_enabled() -> (
+    None
+):
+    assert Settings(_env_file=None).google_calendar_enabled is False
+    with pytest.raises(ValidationError, match="GOOGLE_CALENDAR_ENABLED=true requires"):
+        Settings(
+            _env_file=None,
+            google_calendar_enabled=True,
+            google_credentials_path=None,
+            google_calendar_id=None,
+        )
+
+    settings = Settings(
+        _env_file=None,
+        google_calendar_enabled=True,
+        google_credentials_path="/synthetic/credentials.json",
+        google_calendar_id="synthetic@example.test",
+    )
+    assert settings.google_calendar_http_timeout_seconds == 15
+    assert settings.google_calendar_poll_interval_seconds == 5
+
+
 def test_mcp_timeouts_are_positive_and_bounded() -> None:
     settings = Settings(
         _env_file=None,

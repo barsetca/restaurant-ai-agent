@@ -105,8 +105,15 @@ class AgentService:
         message: str,
         conversation_id: str | None = None,
         update_id: int | None = None,
+        *,
+        telegram_user_id: int | None = None,
     ) -> str:
-        result = await self.handle_message_result(message, conversation_id, update_id)
+        result = await self.handle_message_result(
+            message,
+            conversation_id,
+            update_id,
+            telegram_user_id=telegram_user_id,
+        )
         return result.text
 
     async def handle_message_result(
@@ -115,6 +122,7 @@ class AgentService:
         conversation_id: str | None = None,
         update_id: int | None = None,
         *,
+        telegram_user_id: int | None = None,
         callback_action: str | None = None,
         callback_revision: int | None = None,
         callback_confirmation_id: str | None = None,
@@ -128,6 +136,7 @@ class AgentService:
             message,
             conversation_id,
             update_id,
+            telegram_user_id=telegram_user_id,
             callback_action=callback_action,
             callback_revision=callback_revision,
             callback_confirmation_id=callback_confirmation_id,
@@ -144,6 +153,7 @@ class AgentService:
         conversation_id: str | None,
         update_id: int | None,
         *,
+        telegram_user_id: int | None = None,
         callback_action: str | None = None,
         callback_revision: int | None = None,
         callback_confirmation_id: str | None = None,
@@ -153,6 +163,7 @@ class AgentService:
             "response": "",
             "error_code": None,
             "conversation_id": conversation_id,
+            "telegram_user_id": telegram_user_id,
             "update_id": update_id,
             "callback_action": callback_action,
             "callback_revision": callback_revision,
@@ -173,6 +184,7 @@ class AgentService:
         update_id: int | None,
         deliver: Callable[[AgentResponse], Awaitable[object]],
         *,
+        telegram_user_id: int | None = None,
         callback_action: str | None = None,
         callback_revision: int | None = None,
         callback_confirmation_id: str | None = None,
@@ -182,6 +194,7 @@ class AgentService:
             message,
             conversation_id,
             update_id,
+            telegram_user_id=telegram_user_id,
             callback_action=callback_action,
             callback_revision=callback_revision,
             callback_confirmation_id=callback_confirmation_id,
@@ -274,11 +287,14 @@ class AgentService:
         conversation_id: str,
         update_id: int | None,
         catalog_ui: dict[str, Any],
+        *,
+        telegram_user_id: int | None = None,
     ) -> CatalogCheckoutResult:
         result = await self._graph.ainvoke(
             {
                 "user_message": "",
                 "conversation_id": conversation_id,
+                "telegram_user_id": telegram_user_id,
                 "update_id": update_id,
                 "catalog_order_action": "checkout",
                 "catalog_order_ui": catalog_ui,
@@ -382,10 +398,6 @@ class AgentService:
         post_cancel_navigation_id = result.get("post_cancel_navigation_id")
         catalog_recovery_screen = result.get("catalog_recovery_screen")
         stale_summary_navigation_id = result.get("stale_summary_navigation_id")
-        archive = result.get("confirmed_order_archive")
-        confirmed_count = (len(archive) if isinstance(archive, list) else 0) + (
-            1 if isinstance(result.get("confirmed_order"), dict) else 0
-        )
         return AgentResponse(
             text=text,
             order_stage=result.get("order_stage")
@@ -452,9 +464,7 @@ class AgentService:
                 if isinstance(result.get("catalog_open_dish_id"), str)
                 else None
             ),
-            can_start_new_order=(
-                result.get("order_stage") == "confirmed" and confirmed_count < 5
-            ),
+            can_start_new_order=(result.get("order_stage") == "confirmed"),
         )
 
 

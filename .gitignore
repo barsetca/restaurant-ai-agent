@@ -24,3 +24,8 @@ htmlcov/
 *.key
 *.p12
 *.pfx
+# Database backups
+*.dump
+*.backup
+/backups/
+/db_backups/

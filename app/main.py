@@ -8,6 +8,7 @@ from app.agent.checkpoint import checkpoint_is_ready, open_checkpoint_saver
 from app.agent.service import build_agent_service
 from app.api.health import router as health_router
 from app.bot.bootstrap import build_telegram_application, start_polling, stop_polling
+from app.calendar import CalendarWorker, GoogleCalendarAdapter
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.db.session import create_engine
@@ -16,6 +17,7 @@ from app.mcp.manager import PersistentMenuMcpManager
 from app.orders.dialog import OrderDialog
 from app.orders.intent import LlmOrderIntentExtractor
 from app.orders.settings import OrderSettingsRepository
+from app.orders.placement import OrderPlacementService
 from app.rag.runtime import build_faq_runtime
 
 
@@ -41,11 +43,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.agent_service = None
         app.state.checkpointer = None
         app.state.mcp_manager = None
+        app.state.calendar_worker = None
         app.state.checkpoint_required = app_settings.telegram_enabled
         checkpoint_stack = AsyncExitStack()
         try:
             if app_settings.faq_enabled:
                 app.state.faq_runtime = build_faq_runtime(app_settings)
+            if app_settings.google_calendar_enabled:
+                calendar_adapter = GoogleCalendarAdapter(
+                    app_settings.google_credentials_path or "",
+                    app_settings.google_calendar_id or "",
+                    timeout_seconds=app_settings.google_calendar_http_timeout_seconds,
+                )
+                app.state.calendar_worker = CalendarWorker(
+                    app.state.db_engine,
+                    calendar_adapter,
+                    poll_interval_seconds=(
+                        app_settings.google_calendar_poll_interval_seconds
+                    ),
+                )
+                await app.state.calendar_worker.start()
             if app_settings.telegram_enabled:
                 app.state.checkpointer = await checkpoint_stack.enter_async_context(
                     open_checkpoint_saver(app_settings.database_url)
@@ -86,6 +103,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     menu_factory,
                     OrderSettingsRepository(app.state.db_engine),
                     intent_extractor,
+                    placement_service=OrderPlacementService(app.state.db_engine),
                 )
                 app.state.agent_service = build_agent_service(
                     app.state.faq_runtime.assistant if app.state.faq_runtime else None,
@@ -104,6 +122,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await start_polling(telegram_application)
             yield
         finally:
+            if app.state.calendar_worker is not None:
+                await app.state.calendar_worker.stop()
             if app.state.telegram_application is not None:
                 await stop_polling(app.state.telegram_application)
             if app.state.mcp_manager is not None:

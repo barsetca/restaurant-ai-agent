@@ -42,12 +42,48 @@ async def test_lifespan_creates_and_disposes_engine_without_telegram(
         assert app.state.db_engine is engine
         assert app.state.telegram_application is None
         assert app.state.agent_service is None
+        assert app.state.calendar_worker is None
         create_engine.assert_called_once_with(settings.database_url)
         engine.dispose.assert_not_awaited()
 
     engine.dispose.assert_awaited_once_with()
     build_telegram_application.assert_not_called()
     build_agent_service.assert_not_called()
+
+
+async def test_calendar_worker_follows_lifespan_when_enabled(monkeypatch) -> None:
+    engine = Mock()
+    engine.dispose = AsyncMock()
+    adapter = Mock()
+    worker = Mock()
+    worker.start = AsyncMock()
+    worker.stop = AsyncMock()
+    adapter_factory = Mock(return_value=adapter)
+    worker_factory = Mock(return_value=worker)
+    monkeypatch.setattr("app.main.create_engine", Mock(return_value=engine))
+    monkeypatch.setattr("app.main.GoogleCalendarAdapter", adapter_factory)
+    monkeypatch.setattr("app.main.CalendarWorker", worker_factory)
+    settings = Settings(
+        _env_file=None,
+        google_calendar_enabled=True,
+        google_credentials_path="/synthetic/credentials.json",
+        google_calendar_id="synthetic@example.test",
+    )
+    app = create_app(settings)
+
+    async with app.router.lifespan_context(app):
+        assert app.state.calendar_worker is worker
+        worker.start.assert_awaited_once_with()
+        worker.stop.assert_not_awaited()
+
+    worker.stop.assert_awaited_once_with()
+    adapter_factory.assert_called_once_with(
+        "/synthetic/credentials.json",
+        "synthetic@example.test",
+        timeout_seconds=15.0,
+    )
+    worker_factory.assert_called_once_with(engine, adapter, poll_interval_seconds=5.0)
+    engine.dispose.assert_awaited_once_with()
 
 
 async def test_telegram_without_faq_builds_safe_agent_once(monkeypatch) -> None:
@@ -118,7 +154,7 @@ async def test_telegram_without_faq_builds_safe_agent_once(monkeypatch) -> None:
         catalog_menu_factory=build_telegram_application.call_args.kwargs[
             "catalog_menu_factory"
         ],
-            menu_media_root=None,
+        menu_media_root=None,
     )
     assert callable(build_telegram_application.call_args.kwargs["catalog_menu_factory"])
     manager_factory.assert_called_once()

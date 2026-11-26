@@ -3,6 +3,8 @@
 ## Приоритеты
 1. Новое явно подтвержденное пользователем решение; 2. `docs/DECISIONS.md`; 3. `docs/ORIGINAL_REQUIREMENTS.md`; 4. архитектурные документы; 5. текущий этап. При конфликте или изменении scope остановиться и запросить решение. Исходные DOCX доступны владельцу проекта в ChatGPT Sources, но не обязаны находиться в репозитории.
 
+Приоритет D60: сначала работоспособный MVP и переиспользование существующего кода. Минимизировать расход токенов: читать релевантные разделы объёмных документов через поиск, не перечитывать historical reports/snapshots без объективной необходимости, не добавлять speculative infrastructure, dependencies или универсальные механизмы на будущее. Обязательные preflight, безопасность, документация, tests и safe snapshot при этом не сокращаются.
+
 ## Перед каждым заданием
 - Прочитать `docs/CODEX_RULES.md`, `docs/DEVELOPMENT_STATUS.md`, `docs/ORIGINAL_REQUIREMENTS.md`, `docs/ARCHITECTURE.md`, `docs/DATABASE_ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/PROJECT_HANDOFF.md`.
 - Проверить `git status`, существующие файлы, миграции, тесты и конфигурацию. Не удалять работу пользователя, не выполнять `git push` без разрешения.

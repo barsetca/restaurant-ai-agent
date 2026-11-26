@@ -7,6 +7,8 @@ services:
       MENU_MEDIA_ROOT: /app/static
       QDRANT_URL: http://qdrant:6333
       GOOGLE_CREDENTIALS_PATH: /run/secrets/restaurant-ai-agent-dev-bca3ed05c181.json
+      GOOGLE_CALENDAR_ENABLED: ${GOOGLE_CALENDAR_ENABLED:-false}
+      GOOGLE_CALENDAR_ID: ${GOOGLE_CALENDAR_ID:-}
       THREAD_ID_HMAC_SECRET: ${THREAD_ID_HMAC_SECRET:-}
       THREAD_ID_HMAC_KEY_ID: ${THREAD_ID_HMAC_KEY_ID:-v1}
     volumes:

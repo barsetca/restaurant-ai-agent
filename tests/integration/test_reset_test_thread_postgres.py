@@ -282,8 +282,11 @@ async def test_representative_reset_is_exact_complete_idempotent_and_runtime_cle
     target_before, other_before = await _seed_graph_state(url)
     assert len(target_before["confirmed_order_archive"]) == 4
     assert target_before["confirmed_order"] is not None
-    blocked = OrderDialog._start_new_order(target_before)
-    assert blocked["error_code"] == "confirmed_archive_full"
+    new_order = OrderDialog._start_new_order(target_before)
+    assert new_order["error_code"] is None
+    assert new_order["confirmed_order"] is None
+    assert len(new_order["confirmed_order_archive"]) == 5
+    assert new_order["cart"] == []
 
     old_delivery = CatalogDeliveryResult(
         CatalogDeliveryOutcome.SUCCESS,

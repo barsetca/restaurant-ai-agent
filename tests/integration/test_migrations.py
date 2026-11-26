@@ -148,6 +148,11 @@ async def _inspect_schema(url: str) -> None:
                 }
                 assert ("confirmation_key",) in order_unique
                 assert ("source_row_id",) in menu_unique
+                calendar_unique = {
+                    tuple(item["column_names"])
+                    for item in inspector.get_unique_constraints("calendar_jobs")
+                }
+                assert ("order_id",) in calendar_unique
                 menu_columns = {
                     column["name"]: column
                     for column in inspector.get_columns("menu_items")
@@ -188,7 +193,6 @@ async def _inspect_schema(url: str) -> None:
                     "ix_order_items_menu_item_id",
                     "ix_conversation_state_user_id",
                     "ix_unanswered_questions_created_at",
-                    "ix_calendar_jobs_order_id",
                     "ix_calendar_jobs_status_next_attempt",
                 } <= index_names
 

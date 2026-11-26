@@ -4,7 +4,7 @@
 
 This repository contains the infrastructure, FAQ RAG, hybrid LangGraph order dialog, PostgreSQL-backed conversation checkpoints, and read-only MCP menu tools for a single synthetic restaurant. FAQ data is read from Google Sheets, embedded through OpenAI, indexed in Qdrant, and converted into a grounded Russian answer. Order language is extracted into a strict proposal while deterministic code owns cart mutations, pricing, validation, and confirmation.
 
-Cart/contact/confirmed drafts persist in the official checkpoint. M5.2-A4 deterministic checkout and final Telegram UX were owner-accepted on 2026-11-24. Durable order creation, Google Calendar, Menu/Settings sync, admin UI, and operator handoff are not implemented yet.
+Cart/contact checkout state persists in the official checkpoint. M6 creates durable orders and immutable item snapshots, then delivers them idempotently to Google Calendar through a PostgreSQL-backed lifespan worker. M1–M6 are accepted by the owner; M7 Menu/Settings sync/admin is not started.
 
 ## Architecture
 
@@ -16,6 +16,7 @@ Cart/contact/confirmed drafts persist in the official checkpoint. M5.2-A4 determ
 - `app/bot` reuses one `python-telegram-bot` polling application and derives versioned HMAC thread IDs without storing raw chat IDs in graph state.
 - `app/agent` compiles one state-aware LangGraph with an official async PostgreSQL checkpointer; same-thread messages are serialized and Telegram update replay is bounded.
 - `app/orders` limits LLM authority to structured intent extraction and implements deterministic cart, contact, quote, and explicit confirmation rules.
+- `app/calendar` delivers persisted orders with a stable event ID, bounded retries, restart recovery, and no event-loop-blocking Google HTTP.
 - `app/menu` performs bounded menu search and deterministic integer-minor-unit cart calculation in transaction-level read-only PostgreSQL sessions.
 - `app/catalog_ui` defines the pure five-screen catalog state, renderer, navigation and bounded callback protocol used by the Telegram runtime.
 - `mcp_server` exposes six read-only tools over stdio: `search_menu`, `get_dish`, `calculate_cart`, `list_categories`, `browse_menu`, and `inspect_cart`; `app/mcp` contains the typed adapter and an application-scoped manager that reuses one initialized local child across Telegram operations.
@@ -84,6 +85,10 @@ OPENAI_EMBEDDING_MODEL
 OPENAI_EMBEDDING_DIMENSIONS
 GOOGLE_SHEETS_SPREADSHEET_ID
 GOOGLE_CREDENTIALS_PATH
+GOOGLE_CALENDAR_ENABLED
+GOOGLE_CALENDAR_ID
+GOOGLE_CALENDAR_HTTP_TIMEOUT_SECONDS
+GOOGLE_CALENDAR_POLL_INTERVAL_SECONDS
 QDRANT_URL
 QDRANT_COLLECTION
 FAQ_RETRIEVAL_TOP_K
@@ -109,6 +114,8 @@ id | category | question | answer | updated_at | active
 ```
 
 Use stable unique `id` values. Empty rows are skipped, inactive rows are removed from the searchable index, and invalid/duplicate/PII-like active rows abort synchronization so the previous usable index remains recoverable.
+
+Google Calendar is disabled by default. Before M6.3 LIVE acceptance, set `GOOGLE_CREDENTIALS_PATH`, `GOOGLE_CALENDAR_ID`, and `GOOGLE_CALENDAR_ENABLED=true`; do not commit real values. The worker polls every 5 seconds and uses a 15-second HTTP timeout. Failed jobs are automatically attempted at most five times with 30-second, 2-minute, 10-minute, and 30-minute waits. To start a fresh bounded cycle for one exact failed durable order, run `python -m scripts.retry_calendar_job <ORDER_UUID>`. The command changes only the existing job; the normal worker performs the Google operation.
 
 ## Local run
 
@@ -264,7 +271,7 @@ The command uses `ON CONFLICT DO NOTHING`: it preserves all existing values and 
 
 The final summary has revision- and independent-session-bound inline actions: **Подтвердить / Изменить / Отменить заказ**. Checkout can be explicitly suspended into the catalog, cart, or FAQ without losing validated fields. FAQ mode is entered only by its session-bound button and supports multiple questions until explicit **Вернуться к оформлению**. Cart changes during suspension invalidate the quote but preserve contacts. Every rendered summary has a fresh opaque session ID, so buttons from an older summary cannot confirm, edit, or cancel after navigation and return. Edit offers cart, name, phone, address, time, and fresh-summary choices; time editing reuses the bounded date/slot button picker. A real change invalidates the previous quote and requires explicit confirmation again. Cancel requires a second destructive confirmation.
 
-Confirmation produces an immutable checkpoint `confirmed_order` for M6 and replies that the order has not yet been placed. «Новый заказ» archives it in FIFO order and starts an empty draft; at most five current/archive snapshots are retained per thread. `/start` is non-destructive and confirmed snapshots survive draft cancellation. Telegram responses use one sanitized delivery helper: only pre-delivery `ConnectError` gets one bounded retry; ambiguous timeouts are not retried. None of these actions writes `orders`, `order_items`, or `calendar_jobs`.
+Current explicit confirmation creates one durable `orders(calendar_pending)` row, immutable `order_items`, and one `calendar_jobs(pending)` row after authoritative revalidation. Telegram immediately truthfully reports that the order is saved and restaurant transfer is pending; it does not wait for Google. Calendar success later moves the durable order to `placed`. Legacy M5 confirmed snapshots are not auto-placed. Telegram responses continue to use the sanitized delivery helper and existing replay/session guards.
 
 Для абсолютно нового Telegram thread первый catalog checkpoint сохраняет canonical business `draft_revision=0`. Навигация не увеличивает revision; первая cart mutation создаёт revision 1. Поэтому HOME → category → dish → `+` работает без предварительного text order action и так же работает после DEV reset. Mutation callbacks по-прежнему требуют exact active token, acknowledged message ID и revision. Safe stale diagnostics выводит только bounded reason code (`token_mismatch`, `active_message_mismatch`, `business_revision_mismatch` и фактические соседние варианты), без callback token, thread/chat ID, cart или user text.
 
@@ -346,10 +353,10 @@ Live Google Sheets/OpenAI/Qdrant verification has passed on synthetic FAQ data, 
 
 ## Current status
 
-M1–M4, M5.2-A4 and M5.2-A5 are accepted. **M5 is ACCEPTED / COMPLETED** under owner decision D61; M6 is **NOT STARTED / READY FOR DESIGN**, and M7 is **NOT STARTED**. The final functional baseline is R5.3. Its regression evidence is 605 unit PASS (including 115 targeted tests), 15 isolated PostgreSQL 17 C.UTF-8 integration PASS, 17 known PTB warnings, and 3 Qdrant SKIP because `TEST_QDRANT_URL` was unset. M5 confirmation remains a checkpoint snapshot only: it does not create `orders`, `order_items`, or `calendar_jobs`.
+M1–M6 are accepted under D78 / ADR-048. Final M6 evidence reported by the owner: 624 unit PASS, 20 isolated PostgreSQL/Qdrant integration PASS, and 45/45 Telegram/Google Calendar LIVE PASS; schema revision is `0004`. Current confirmation creates a durable order/job, while Google Calendar delivery remains asynchronous and idempotent. M7 is not started.
 
 The accepted Low MVP limitation UX-A5-04 is that an incomplete named-dish viewing request may return a correct one-item list rather than a photo card. FEATURE-01/02, checkpoint retention/pruning, multi-instance locking, ambiguous free-text PII and Telegram delivery/keyboard visibility remain backlog or residual risks. Acceptance is for the agreed MVP scope, not a production-readiness claim.
 
 ## Next milestones
 
-The next activity is architecture and implementation planning for M6. Do not start M6 implementation or M7 without a separately approved task.
+The next activity is M7 design and owner approval. Do not implement M7 without a separately approved task.

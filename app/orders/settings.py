@@ -73,23 +73,39 @@ class OrderSettingsRepository:
                 )
             )
         values = dict(rows.tuples().all())
-        try:
-            timezone = ZoneInfo(values[RESTAURANT_TIMEZONE_KEY])
-            schedule = _parse_schedule(values[DELIVERY_SCHEDULE_KEY])
-            step = _canonical_positive_int(values[DELIVERY_SLOT_STEP_KEY])
-            lead = _canonical_nonnegative_int(values[DELIVERY_MIN_LEAD_KEY])
-            horizon = _canonical_nonnegative_int(values[DELIVERY_BOOKING_HORIZON_KEY])
-        except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
-            raise OrderSettingsError from None
-        if step > 1440 or lead > 10080 or horizon > 365:
-            raise OrderSettingsError
-        return DeliverySettings(
-            timezone=timezone,
-            schedule=schedule,
-            slot_step_minutes=step,
-            min_lead_minutes=lead,
-            booking_horizon_days=horizon,
-        )
+        return delivery_settings_from_values(values)
+
+
+def delivery_fee_from_values(values: dict[str, str]) -> int:
+    value = values.get(DELIVERY_FEE_KEY)
+    try:
+        fee = int(value) if value is not None else -1
+    except (TypeError, ValueError):
+        fee = -1
+    if fee < 0 or str(fee) != value:
+        raise OrderSettingsError
+    return fee
+
+
+def delivery_settings_from_values(values: dict[str, str]) -> DeliverySettings:
+    """Validate a settings snapshot already read by the caller's transaction."""
+    try:
+        timezone = ZoneInfo(values[RESTAURANT_TIMEZONE_KEY])
+        schedule = _parse_schedule(values[DELIVERY_SCHEDULE_KEY])
+        step = _canonical_positive_int(values[DELIVERY_SLOT_STEP_KEY])
+        lead = _canonical_nonnegative_int(values[DELIVERY_MIN_LEAD_KEY])
+        horizon = _canonical_nonnegative_int(values[DELIVERY_BOOKING_HORIZON_KEY])
+    except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
+        raise OrderSettingsError from None
+    if step > 1440 or lead > 10080 or horizon > 365:
+        raise OrderSettingsError
+    return DeliverySettings(
+        timezone=timezone,
+        schedule=schedule,
+        slot_step_minutes=step,
+        min_lead_minutes=lead,
+        booking_horizon_days=horizon,
+    )
 
 
 def _canonical_positive_int(value: str) -> int:

@@ -671,6 +671,8 @@ async def _serialized_agent_delivery(
         await safe_send_reply(target, result.text, operation=operation)
         return result
     service, conversation_id = identity
+    effective_user = getattr(update, "effective_user", None)
+    telegram_user_id = getattr(effective_user, "id", None)
     bot = getattr(context, "bot", None) or getattr(context.application, "bot", None)
     chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
     typing = (
@@ -699,6 +701,9 @@ async def _serialized_agent_delivery(
             conversation_id,
             getattr(update, "update_id", None),
             deliver,
+            telegram_user_id=(
+                telegram_user_id if isinstance(telegram_user_id, int) else None
+            ),
             callback_action=callback_action,
             callback_revision=callback_revision,
             callback_confirmation_id=callback_confirmation_id,
@@ -760,6 +765,14 @@ async def agent_response(
                 update, hmac_secret, str(key_id)
             ),
             update_id=getattr(update, "update_id", None),
+            telegram_user_id=(
+                getattr(getattr(update, "effective_user", None), "id", None)
+                if isinstance(
+                    getattr(getattr(update, "effective_user", None), "id", None),
+                    int,
+                )
+                else None
+            ),
             callback_action=callback_action,
             callback_revision=callback_revision,
             callback_confirmation_id=callback_confirmation_id,
@@ -905,6 +918,14 @@ async def menu_message_handler(
             media_root=context.application.bot_data.get("menu_media_root"),
             chat_id=chat_id,
             conversation_id=conversation_id,
+            telegram_user_id=(
+                getattr(getattr(update, "effective_user", None), "id", None)
+                if isinstance(
+                    getattr(getattr(update, "effective_user", None), "id", None),
+                    int,
+                )
+                else None
+            ),
             update_id=getattr(update, "update_id", None),
             recovery=True,
             recovery_screen=CatalogScreen.CATEGORIES,
@@ -1070,6 +1091,14 @@ async def catalog_callback_handler(
             conversation_id=conversation_id,
             update_id=getattr(update, "update_id", None),
             payload=query.data,
+            telegram_user_id=(
+                getattr(getattr(update, "effective_user", None), "id", None)
+                if isinstance(
+                    getattr(getattr(update, "effective_user", None), "id", None),
+                    int,
+                )
+                else None
+            ),
             callback_message_id=getattr(query.message, "message_id", None),
             checkout_delivery=deliver_checkout,
         )

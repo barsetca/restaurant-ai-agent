@@ -41,6 +41,7 @@ from app.orders.dialog import (
 from app.orders.delivery_slots import DeliverySettings
 from app.orders.intent import deterministic_intent, safe_extract
 from app.orders.settings import OrderSettingsError
+from app.orders.placement import PlacementResult
 
 
 def dish(name: str, price: int = 1000, *, available: bool = True) -> DishDetail:
@@ -135,6 +136,7 @@ def dialog(
     menu: FakeMenu,
     settings: FakeSettings | None = None,
     extractor: object | None = None,
+    placement_service: object | None = None,
 ) -> OrderDialog:
     @asynccontextmanager
     async def factory():
@@ -145,6 +147,7 @@ def dialog(
         settings or FakeSettings(),
         extractor,
         now=lambda: datetime(2026, 11, 18, 12, 0, tzinfo=ZoneInfo("Europe/Madrid")),
+        placement_service=placement_service,
     )
 
 
@@ -1043,6 +1046,281 @@ async def test_delivery_flow_quote_confirm_and_confirm_is_idempotent() -> None:
     assert state["response"] == CONFIRMED_MESSAGE
     state = apply(state, await order.handle(state))
     assert state["confirmed_order"] == confirmed_order
+
+
+@pytest.mark.asyncio
+async def test_durable_placement_clears_checkout_only_after_success() -> None:
+    order_id = uuid4()
+
+    class Placement:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.outcome = "retryable_failure"
+
+        async def place(self, snapshot, *, telegram_user_id, now):
+            del snapshot, now
+            assert telegram_user_id == 777
+            self.calls += 1
+            return PlacementResult(
+                self.outcome,
+                order_id=order_id if self.outcome == "placed" else None,
+            )
+
+    current = dish("Рататуй", 1350)
+    placement = Placement()
+    order = dialog(FakeMenu([current]), placement_service=placement)
+    contacts = ContactData(
+        customer_name="Иван Тестов",
+        phone="+34600000001",
+        address="Calle Sintética 10",
+        requested_at="2026-11-18T13:30:00+01:00",
+    )
+    state = {
+        "order_stage": "idle",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": contacts.model_dump(mode="json"),
+        "draft_revision": 2,
+        "telegram_user_id": 777,
+    }
+    state = apply(state, await order._prepare_quote(state, contacts))
+    assert placement.calls == 0
+    state.update(user_message="Подтверждаю", action_proposal={"action": "confirm"})
+    foreign = await order.handle({**state, "telegram_user_id": 778})
+    assert foreign["error_code"] == "foreign_checkout_callback"
+    assert placement.calls == 0
+    failed = await order.handle(state)
+    assert failed["error_code"] == "placement_failed"
+    assert "cart" not in failed
+    assert "contacts" not in failed
+    placement.outcome = "placed"
+    result = await order.handle(state)
+
+    assert placement.calls == 2
+    assert result["cart"] == []
+    assert result["contacts"] == {}
+    assert result["quote_snapshot"] is None
+    assert result["confirmed_order"] is None
+    assert result["durable_order_reference"] == {
+        "order_id": str(order_id),
+        "confirmation_key": state["placement_confirmation_key"],
+    }
+    assert result["order_stage"] == "idle"
+    assert "Повторно оформлять заказ не нужно" in result["response"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_placement_preserves_snapshot_until_reconciliation() -> None:
+    order_id = uuid4()
+
+    class Placement:
+        def __init__(self) -> None:
+            self.snapshots = []
+            self.outcomes = ["unknown", "placed"]
+
+        async def place(self, snapshot, *, telegram_user_id, now):
+            del telegram_user_id, now
+            self.snapshots.append(snapshot)
+            outcome = self.outcomes.pop(0)
+            return PlacementResult(
+                outcome, order_id=order_id if outcome == "placed" else None
+            )
+
+    current = dish("Рататуй", 1350)
+    menu = FakeMenu([current])
+    settings = FakeSettings()
+    placement = Placement()
+    order = dialog(menu, settings, placement_service=placement)
+    contacts = ContactData(
+        customer_name="Иван Тестов",
+        phone="+34600000001",
+        address="Calle Sintética 10",
+        requested_at="2026-11-18T13:30:00+01:00",
+    )
+    state = {
+        "order_stage": "idle",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": contacts.model_dump(mode="json"),
+        "draft_revision": 2,
+        "telegram_user_id": 777,
+    }
+    state = apply(state, await order._prepare_quote(state, contacts))
+    original_key = state["placement_confirmation_key"]
+    original_quote = deepcopy(state["quote_snapshot"])
+    state.update(user_message="Подтверждаю", action_proposal={"action": "confirm"})
+
+    state = apply(state, await order.handle(state))
+    assert state["error_code"] == "placement_outcome_unknown"
+    assert state["placement_reconciliation_pending"] is True
+    assert state["placement_confirmation_key"] == original_key
+    assert state["quote_snapshot"] == original_quote
+
+    blocked = await order.handle({**state, "action_proposal": {"action": "new_order"}})
+    assert blocked["error_code"] == "placement_reconciliation_pending"
+    assert (
+        OrderDialog._start_new_order(state)["error_code"]
+        == "placement_reconciliation_pending"
+    )
+
+    # Current menu/fee/slot are deliberately no longer valid. Reconciliation
+    # must use the persisted snapshot and stable key before reading them.
+    menu.dishes[current.dish_id] = current.model_copy(update={"price_minor": 9999})
+    settings.fee = 999
+    settings.delivery = DeliverySettings(
+        timezone=ZoneInfo("Europe/Madrid"),
+        schedule=((),) * 7,
+        slot_step_minutes=30,
+        min_lead_minutes=60,
+        booking_horizon_days=7,
+    )
+    saver = InMemorySaver()
+    graph = build_agent_graph(None, checkpointer=saver, order_dialog=order)
+    config = {"configurable": {"thread_id": "m6-unknown-placement"}}
+    await graph.aupdate_state(config, state)
+    service = AgentService(graph, persistence_required=True)
+    result = await service.handle_message_result(
+        "Подтверждаю",
+        "m6-unknown-placement",
+        update_id=901,
+        telegram_user_id=777,
+        callback_action="confirm",
+        callback_revision=state["draft_revision"],
+        callback_confirmation_id=state["summary_session_id"],
+    )
+    after_recovery = await graph.aget_state(config)
+
+    assert result.error_code is None
+    assert (
+        after_recovery.values["durable_order_reference"]["confirmation_key"]
+        == original_key
+    )
+    assert [snapshot.confirmation_key for snapshot in placement.snapshots] == [
+        original_key,
+        original_key,
+    ]
+    assert [snapshot.items for snapshot in placement.snapshots] == [
+        placement.snapshots[0].items,
+        placement.snapshots[0].items,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unknown_placement_known_absence_uses_one_current_reconfirmation() -> (
+    None
+):
+    class Placement:
+        async def place(self, snapshot, *, telegram_user_id, now):
+            del snapshot, telegram_user_id, now
+            return PlacementResult("reconfirmation_required")
+
+    current = dish("Рататуй", 1350)
+    order = dialog(FakeMenu([current]), placement_service=Placement())
+    contacts = ContactData(
+        customer_name="Иван Тестов",
+        phone="+34600000001",
+        address="Calle Sintética 10",
+        requested_at="2026-11-18T13:30:00+01:00",
+    )
+    state = {
+        "order_stage": "awaiting_confirmation",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": contacts.model_dump(mode="json"),
+        "draft_revision": 2,
+        "telegram_user_id": 777,
+        "checkout_owner_user_id": 777,
+        "placement_confirmation_key": uuid4().hex,
+        "placement_reconciliation_pending": True,
+        "quote_snapshot": (await order._prepare_quote({"draft_revision": 2}, contacts))[
+            "quote_snapshot"
+        ],
+        "action_proposal": {"action": "confirm"},
+    }
+
+    result = await order._reconcile_pending_placement(state)
+
+    assert result["placement_reconciliation_pending"] is False
+    assert result["order_stage"] == "awaiting_confirmation"
+    assert "подтвердите еще раз" in result["response"]
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_failure_after_business_commit_reconciles_same_key() -> None:
+    current = dish("Рататуй", 1350)
+    order_id = uuid4()
+
+    class Placement:
+        def __init__(self) -> None:
+            self.keys: list[str] = []
+
+        async def place(self, snapshot, *, telegram_user_id, now):
+            del telegram_user_id, now
+            self.keys.append(snapshot.confirmation_key)
+            return PlacementResult("placed", order_id=order_id)
+
+    class FailingPlacedSaver(InMemorySaver):
+        fail_enabled = False
+
+        async def aput(self, config, checkpoint, metadata, new_versions):
+            durable = checkpoint.get("channel_values", {}).get(
+                "durable_order_reference"
+            )
+            if self.fail_enabled and durable is not None:
+                raise ConnectionError("synthetic checkpoint failure after commit")
+            return await super().aput(config, checkpoint, metadata, new_versions)
+
+    placement = Placement()
+    order = dialog(FakeMenu([current]), placement_service=placement)
+    contacts = ContactData(
+        customer_name="Иван Тестов",
+        phone="+34600000001",
+        address="Calle Sintética 10",
+        requested_at="2026-11-18T13:30:00+01:00",
+    )
+    state = {
+        "order_stage": "idle",
+        "cart": [{"dish_id": str(current.dish_id), "quantity": 1}],
+        "contacts": contacts.model_dump(mode="json"),
+        "draft_revision": 2,
+        "telegram_user_id": 777,
+    }
+    state = apply(state, await order._prepare_quote(state, contacts))
+    saver = FailingPlacedSaver()
+    graph = build_agent_graph(None, checkpointer=saver, order_dialog=order)
+    config = {"configurable": {"thread_id": "m6-checkpoint-failure"}}
+    await graph.aupdate_state(config, state)
+    saver.fail_enabled = True
+    service = AgentService(graph, persistence_required=True)
+    kwargs = {
+        "update_id": 900,
+        "telegram_user_id": 777,
+        "callback_action": "confirm",
+        "callback_revision": 2,
+        "callback_confirmation_id": state["summary_session_id"],
+    }
+    failed_response = await service.handle_message_result(
+        "Подтверждаю", "m6-checkpoint-failure", **kwargs
+    )
+    assert failed_response.error_code == "agent_error"
+    assert placement.keys == [state["placement_confirmation_key"]]
+
+    # Model the durable business commit with the checkpoint still at its prior
+    # summary after a process restart. The same stable key must reconcile.
+    recovery_saver = InMemorySaver()
+    recovery_graph = build_agent_graph(
+        None, checkpointer=recovery_saver, order_dialog=order
+    )
+    await recovery_graph.aupdate_state(config, state)
+    recovery_service = AgentService(recovery_graph, persistence_required=True)
+    recovered = await recovery_service.handle_message_result(
+        "Подтверждаю", "m6-checkpoint-failure", **kwargs
+    )
+    after_recovery = await recovery_graph.aget_state(config)
+    assert placement.keys == [
+        state["placement_confirmation_key"],
+        state["placement_confirmation_key"],
+    ]
+    assert recovered.error_code is None
+    assert after_recovery.values["cart"] == []
+    assert after_recovery.values["durable_order_reference"]["order_id"] == str(order_id)
 
 
 def test_summary_uses_html_escaping_madrid_time_and_consistent_confirmation_help() -> (
@@ -2782,7 +3060,7 @@ async def test_legacy_pending_confirmation_without_session_fails_safe() -> None:
 
 
 @pytest.mark.asyncio
-async def test_new_order_limit_counts_archive_and_current() -> None:
+async def test_new_order_limit_no_longer_blocks_next_order() -> None:
     order = dialog(FakeMenu([]))
     archive = [confirmed_snapshot(f"key-{index}") for index in range(4)]
     current = confirmed_snapshot("current")
@@ -2794,9 +3072,11 @@ async def test_new_order_limit_counts_archive_and_current() -> None:
             "action_proposal": {"action": "new_order"},
         }
     )
-    assert result["error_code"] == "confirmed_archive_full"
-    assert "confirmed_order" not in result
-    assert archive[-1]["confirmation_key"] == "key-3"
+    assert result["error_code"] is None
+    assert result["order_stage"] == "idle"
+    assert result["confirmed_order"] is None
+    assert len(result["confirmed_order_archive"]) == 5
+    assert result["confirmed_order_archive"][-1]["confirmation_key"] == "current"
 
 
 @pytest.mark.asyncio

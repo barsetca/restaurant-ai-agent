@@ -12,10 +12,10 @@
 | `conversation_state` | `thread_id`, `user_id`, `updated_at` | Только application metadata M1; не используется как LangGraph checkpoint |
 | `faq_sync` | `source_row_id`, `content_hash`, `indexed_at` | Контроль версии FAQ в Qdrant |
 | `unanswered_questions` | `id`, `sanitized_question`, `created_at`, `escalation_status` | Только обезличенный текст |
-| `calendar_jobs` | `id`, `order_id`, `attempt_count`, `status`, `next_attempt_at`, `last_error` | FK на заказ; повторные попытки и аудит |
+| `calendar_jobs` | `id`, `order_id`, `attempt_count`, `status`, `next_attempt_at`, `last_error` | FK на заказ; unique `order_id`, ровно одна job на durable order; retry M6.2 обновляет эту строку |
 
 ## Связи
-`orders 1:N order_items`; `menu_items 1:N order_items`; `orders 1:N calendar_jobs` (или один активный job с уникальным ограничением — уточнить на M7). Внешние ключи и индексы обязательны.
+`orders 1:N order_items`; `menu_items 1:N order_items`; `orders 1:1 calendar_jobs` через unique FK `calendar_jobs.order_id`. Внешние ключи и индексы обязательны.
 
 ## Деньги и подтверждение
 EUR; integer minor units. Сумма позиций, доставка и общий итог вычисляются сервером. При изменении цен/доставки до подтверждения нужен новый показ итоговой суммы и новое подтверждение. После подтверждения snapshots не переписываются. `confirmation_key` обеспечивает идемпотентность заказа; для Calendar нужна отдельная защита от дублей.
@@ -90,8 +90,16 @@ M5.2-A5.3-R2 не меняет schema/MCP contracts и не запускает M
 - В основной development-БД key установлен явной operator-операцией в `350` minor units. Это runtime data, не Alembic migration и не application default.
 - M5 не выполняет INSERT/UPDATE в `orders`, `order_items`, `calendar_jobs` или menu rows. Quote и confirmation остаются checkpoint draft; durable order появляется только в M6 после повторной проверки.
 
+## M6 durable placement и Calendar delivery (ACCEPTED, D78)
+
+`orders.status` начинается с `calendar_pending`; `calendar_jobs.status` — с `pending`, `attempt_count=0`. Одна `SERIALIZABLE` transaction с row locks на фактически проверяемые menu/settings исключает изменение цен/availability/fee/slot между authoritative validation и INSERT. `orders.confirmation_key` обеспечивает placement idempotency, unique `calendar_jobs.order_id` — one-job-per-order. Snapshot order/items после commit не пересчитывается по текущему меню.
+
+Business transaction и LangGraph checkpoint остаются разными transactions. Stable key сохраняется в summary checkpoint до business attempt; после business commit checkpoint хранит только `order_id` + key. D76 unknown outcome сохраняет original key/snapshot и `placement_reconciliation_pending`; до reconciliation checkpoint не разрешает destructive checkout transition. Recovery сверяет owner и immutable snapshot до current menu/settings validation. Historical checkpoint versions могут продолжать содержать PII; production pruning/retention не реализованы и полного удаления PII проект не заявляет.
+
+M6.2 не меняет schema head `0004`. Worker отдельной короткой transaction выбирает due `pending` job, фиксирует `processing` и увеличивает `attempt_count`, затем освобождает locks до Google HTTP. Успех одной transaction сохраняет `orders.calendar_event_id`, `orders.status=placed` и `calendar_jobs.status=succeeded`. Transient normal API failure возвращает ту же строку в `pending` с `next_attempt_at`; после пятой попытки либо permanent error устанавливается `failed`. D77 допускает recovery interrupted processing/DB finalization за этим budget на той же строке и stable event ID. Startup recovery переводит оставшийся `processing` в due `pending`. Manual retry сбрасывает budget только существующей failed job, не создавая строк.
+
 ## Нерешенные вопросы
-Жизненный цикл статусов заказа и Calendar, схема M6 persistence/idempotency, а также retention/pruning checkpoint history с PII. Решать в соответствующем milestone и отражать в `DECISIONS.md`.
+Schema head accepted M6 — `0004`. Production retention/pruning checkpoint history с PII остаётся отложенным риском. Calendar worker рассчитан на утверждённый single-instance deployment; production multi-instance lease/locking не реализован.
 
 ## DEV-only exact thread reset (D33)
 

@@ -1,5 +1,61 @@
 # Development Status — Restaurant AI Agent
 
+## M6 Final Owner Acceptance — 2026-11-26
+
+**M1–M6: ACCEPTED / OWNER VERIFIED / DOCUMENTATION FINALIZED / ACCEPTANCE COMMITTED. M7: NOT STARTED.** D78 / ADR-048 records the owner decision. Final schema revision: `0004`.
+
+Owner-reported post-fix automated regression: **624 unit PASS / 17 existing PTB warnings / 6.79s**, **20 isolated PostgreSQL/Qdrant integration PASS / 26.38s**, total **644 PASS**, 0 failed, 0 skipped. Owner LIVE acceptance: **45/45 PASS** (LIVE-A–E 38/38 pre-M6.3-B; LIVE-F 7/7 after rebuild/recreate). Google API CREATE 200 / READ 200 / DELETE 204; Compose PASS; Calendar enabled/operational; no open blocking QA.
+
+Accepted MVP limitations remain: single-instance Calendar worker; checkpoint PII retention/pruning deferred; no async Telegram Calendar-status notification; FEATURE-01/02 backlog; ambiguous free-text PII residual risk; QA-35 16-file formatting debt deferred; 17 PTB warnings accepted; D77 recovery exception. D60 remains mandatory. Next step: M7 design and owner approval before any implementation.
+
+## M6.3-B Final Placement Safety Correction — 2026-11-26
+
+**M6.3-B IMPLEMENTED / TARGETED VERIFICATION PASS / OWNER FINAL REGRESSION AND ACCEPTANCE PENDING.** Owner evidence before this correction: Telegram/Calendar LIVE **38/38 PASS**, full unit **622 PASS / 17 warnings / 5.80s**, isolated full integration **20 PASS**, QA-38 Compose PASS and QA-39 reset assertion correction OWNER VERIFIED. These are pre-fix results and are not claimed as post-fix regression.
+
+QA-37.2 / D76 is corrected: `placement_reconciliation_pending` persists the original confirmation key and immutable summary snapshot after an unknown commit outcome. It blocks new-order/checkout mutations; explicit repeat confirmation invokes existing reconciliation before current menu price, fee or delivery-slot validation. A reconciled durable order succeeds without another INSERT; known absence returns to the established validation/reconfirmation policy. QA-40 / D77 documents that only interrupted Calendar processing/DB-finalization recovery may replay the existing stable event beyond five normal API attempts.
+
+Targeted unit regression for affected placement/checkpoint paths **5 PASS**; scoped Ruff/format PASS. Calendar fifth-attempt DB-finalization recovery regression was updated but not run locally because no isolated PostgreSQL environment was configured in this iteration; owner must run the post-fix commands in report 091. No running backend/DB/Qdrant/Calendar/Telegram/.env was changed. M6 is not ACCEPTED; M7 remains NOT STARTED.
+
+## M6.2 Google Calendar Integration — 2026-11-26
+
+**M1–M5: ACCEPTED. M6.1: IMPLEMENTED / TARGETED PASS. M6.2: IMPLEMENTED / TARGETED AUTOMATED VERIFIED / OWNER ACCEPTANCE PENDING. M6.3 и M7: NOT STARTED.** Baseline: 088 M6.1, D61 / ADR-045 и OWNER APPROVED D62–D75 / ADR-046.
+
+`app/calendar` формирует событие только из persisted `orders`/`order_items`, использует стабильный Google-compatible ID `ord<order UUID hex>` и private durable-order marker. FastAPI lifespan запускает один последовательный worker только при `GOOGLE_CALENDAR_ENABLED=true`; polling interval — 5 секунд. Blocking Google auth/REST выполняется вне event loop с timeout 15 секунд. После подтверждённого create/owned recovery одна DB transaction переводит order в `placed`, job в `succeeded` и сохраняет `calendar_event_id`.
+
+Job фиксируется как `processing` и увеличивает `attempt_count` до HTTP-вызова; startup возвращает незавершённые `processing` в due `pending`. Retry ограничен пятью попытками: после первой ошибки 30 секунд, затем 2 минуты, 10 минут и 30 минут; transient network/429/5xx и rate-limit 403 повторяются, permanent config/auth/permissions/data завершаются досрочно. Conflict и ambiguous timeout проверяют stable event ID и private owner marker; чужое событие не изменяется. Manual retry переиспользует exact failed job: `python -m scripts.retry_calendar_job <ORDER_UUID>`.
+
+Targeted verification: Calendar/config/lifespan unit **30 PASS**; directly affected unit regression with order dialog **153 PASS**; isolated PostgreSQL migration + M6.1 placement + Calendar state transitions **4 PASS**; scoped Ruff/format, compileall и diff checks PASS. Full M6.3 regression, Google LIVE и Telegram LIVE не запускались. Рабочие backend/DB/calendar/.env/user data не изменялись. Owner ранее подтвердил Google Calendar API access: CREATE 200 / READ 200 / DELETE 204. Schema head остаётся `0004`; новая migration не потребовалась.
+
+### Актуальный roadmap
+
+| Milestone | Статус | Следующий шаг |
+|---|---|---|
+| M5 | ACCEPTED / COMPLETED | Не переоткрывать без объективного дефекта |
+| M6.1 | IMPLEMENTED / TARGETED PASS | Входит в M6.3 acceptance baseline |
+| M6.2 | IMPLEMENTED / TARGETED VERIFIED | Owner acceptance, затем отдельный M6.3 |
+| M6.3 | NOT STARTED | Final acceptance, broader regression и LIVE |
+| M7 | NOT STARTED | Admin + Menu/Settings sync отдельным milestone |
+
+## M6.1 Durable Order Placement — 2026-11-26
+
+**M1–M5: ACCEPTED. M6.1: IMPLEMENTED / TARGETED AUTOMATED VERIFICATION PASS / OWNER REVIEW PENDING. M6.2: NOT STARTED. M7: NOT STARTED.** Baseline: acceptance commit `ead6416935b284d47242e92041d5f6f05dc3c920`, D61/ADR-045, accepted snapshot 087.
+
+Explicit current checkout confirmation now persists one `orders` row (`calendar_pending`), historical `order_items` and one `calendar_jobs` row (`pending`) in a single PostgreSQL transaction. Stable checkpointed `placement_confirmation_key`, DB uniqueness, owner/snapshot reconciliation and existing update/session/revision guards prevent duplicate placement. Authoritative validation locks current menu/settings rows and checks contacts, availability, prices, delivery fee and slot before inserts. Changed amounts require a new summary/confirmation; unavailable item or invalid slot creates no order. Successful commit clears current cart/contacts/quote/full snapshot and retains only a minimal durable reference; historical checkpoint versions can still contain PII and production pruning remains out of scope.
+
+Schema head is `0004`: unique `calendar_jobs.order_id`. M6.2 Calendar adapter/worker/retry/event ID and M7 were not implemented. Running backend, working database, Telegram and user data were not changed.
+
+Verification: affected M5/M6 unit regression **341 PASS**; additional focused unit pass **140 PASS**; isolated PostgreSQL migration + M6 transaction suite **3 PASS**; isolated real M5 PostgreSQL/MCP/checkpoint regression **1 PASS**; scoped Ruff, format, compileall and `git diff --check` PASS. Full M6.3 regression and Telegram LIVE were not run by scope.
+
+### Исторический roadmap M6.1
+
+| Milestone | Статус | Следующий шаг |
+|---|---|---|
+| M5 | ACCEPTED / COMPLETED | Не переоткрывать без объективного дефекта |
+| M6.1 | IMPLEMENTED / TARGETED PASS | Owner review, затем отдельный M6.2 |
+| M6.2 | NOT STARTED | Google Calendar integration по D67/D68/D70/D71 |
+| M6.3 | NOT STARTED | Final acceptance и более широкая regression |
+| M7 | NOT STARTED | Admin + Menu/Settings sync отдельным milestone |
+
 ## M5 final acceptance and closure — 2026-11-26
 
 **M1–M4: ACCEPTED. M5.2-A4: ACCEPTED. M5.2-A5: ACCEPTED / OWNER LIVE VERIFIED WITH APPROVED MVP LIMITATIONS. M5: ACCEPTED / COMPLETED. M6: NOT STARTED / READY FOR DESIGN. M7: NOT STARTED.**
@@ -76,7 +132,7 @@ Acceptance artifacts: `history/087_M5_2_A5_M5_ACCEPTANCE_REPORT.md` and `history
 
 **Проверка D04/D05:** PARTIALLY VERIFIED (2026-11-20): обязательный непустой `browse_menu.category`, protocol/client/MenuService и PostgreSQL integration PASS; full unit 270 PASS. Общий `ruff format --check ... tests` FAIL: 16 ранее существовавших файлов вне scope требуют форматирования. Owner acceptance не проводился. Подробности: `history/045_M5_2_A3_1_contract_correction_final_verification_report.md`.
 
-**Дата:** 2026-11-23. **Текущий milestone:** M5 — Cart & Confirmation. **Состояние:** IN PROGRESS / M5.2-A2.3 LIVE ACCEPTED / M5.2-A3.1–A3.4 ACCEPTED / A4 READY FOR OWNER LIVE ACCEPTANCE. M1–M4 остаются READY. A5 и M6 не начинать автоматически.
+**Исторический снимок на 2026-11-23:** M5 тогда был IN PROGRESS. Актуальный статус находится в начале документа: M5 ACCEPTED, M6.1 implemented, M6.2/M7 NOT STARTED.
 
 ## Этапы
 
@@ -86,8 +142,8 @@ Acceptance artifacts: `history/087_M5_2_A5_M5_ACCEPTANCE_REPORT.md` and `history
 | M2 / день 3 | Sheets FAQ → OpenAI embeddings → Qdrant, grounded answer/fallback | DONE / READY | Live Sheets/OpenAI/Qdrant, Telegram E2E и secure logging PASS |
 | M3 / день 4 | LangGraph state, routing, checkpoint | IN PROGRESS / M3.1 READY / M3.2 READY | Official PostgreSQL persistence/restart PASS; manual Telegram E2E M3.2 owner-confirmed PASS |
 | M4 / день 5 | MCP server/client, меню, расчет | DONE / READY | Unit/protocol/PostgreSQL/real stdio/Docker PASS |
-| M5 / день 6 | Корзина, сбор данных, подтверждение | IN PROGRESS / M5.2-A2.3, A3.1–A3.4, A4 ACCEPTED | A4 owner LIVE accepted: deterministic checkout, cart/revision/quote/checkpoint invariants, suspension/recovery, delivery-slot UX and final Telegram UX; durable placement remains M6 |
-| M6 / день 7 | Сохранение заказа, Calendar, идемпотентность | NOT STARTED | — |
+| M5 / день 6 | Корзина, сбор данных, подтверждение | ACCEPTED / COMPLETED (D61) | Историческая roadmap-строка; актуальный roadmap находится в начале документа |
+| M6 / день 7 | Сохранение заказа, Calendar, идемпотентность | M6.1 IMPLEMENTED / TARGETED PASS; M6.2 NOT STARTED | Calendar integration — отдельный следующий этап |
 | M7 / день 8 | Admin, Sheets Menu/Settings sync, логи, оператор | NOT STARTED | — |
 | M8 / день 9 | Тесты, 15+ evaluation, smoke | NOT STARTED | — |
 | M9 / день 10 | README, GitHub, скриншоты, скринкаст | NOT STARTED | — |
@@ -350,11 +406,11 @@ Acceptance artifacts: `history/087_M5_2_A5_M5_ACCEPTANCE_REPORT.md` and `history
 | Startup logs | PASS: Telegram token redacted; no traceback/startup error |
 | `git diff --check` | PASS |
 | Lockfile | PASS: `uv lock --check`; unchanged dependency set |
-| Manual Telegram E2E M5 | NOT RUN: requires owner chat confirmation |
+| Manual Telegram E2E M5 | HISTORICAL: на этой итерации NOT RUN; позднее выполнено и M5 принят владельцем по D61/ADR-045 |
 
 Автоматический replay сохраняет mutation и processed update metadata одним terminal graph node update. Если process падает до этого checkpoint, update безопасно выполняется заново; если после checkpoint, повтор возвращает cached response и mutation не повторяется. Это не заменяет distributed lock: одновременно должен работать один polling/backend instance.
 
-M5 остаётся **ACCEPTANCE PENDING**, пока владелец не подтвердит ручной Telegram E2E: menu browse/search/detail, multi-item add/edit/remove/view, FAQ interleaving, contact validation, vague/past time rejection, restart recovery, summary, exact confirmation/reconfirmation и cancel. Следующий milestone M6 не начинать без отдельного задания.
+Исторически на этой итерации M5 оставался **ACCEPTANCE PENDING**. Это superseded решением D61/ADR-045: M5 ACCEPTED / COMPLETED; M6.1 реализован отдельным заданием.
 
 ## M5 Manual E2E defects — diagnostic checkpoint
 

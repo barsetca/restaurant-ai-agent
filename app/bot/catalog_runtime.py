@@ -444,6 +444,7 @@ async def run_catalog_update(
     bot: Any,
     chat_id: int,
     conversation_id: str,
+    telegram_user_id: int | None = None,
     update_id: int | None,
     payload: object | None = None,
     callback_message_id: int | None = None,
@@ -618,6 +619,7 @@ async def run_catalog_update(
                         conversation_id,
                         update_id,
                         invalidated.to_checkpoint(),
+                        telegram_user_id=telegram_user_id,
                     )
                 if checkout.replayed:
                     _timing(
