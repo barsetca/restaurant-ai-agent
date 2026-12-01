@@ -1,10 +1,12 @@
 # Restaurant AI Agent
 
+**M1–M7 ACCEPTED / TECHNICAL MVP ACCEPTED / DEVELOPMENT COMPLETE.** Владелец утвердил D121/ADR-056 2026-12-01. Это не означает, что учебный проект уже сдан или опубликован. D120 сохраняется: UX03 — deferred backlog, не реализован и не принят.
+
 ## Overview
 
 This repository contains the infrastructure, FAQ RAG, hybrid LangGraph order dialog, PostgreSQL-backed conversation checkpoints, and read-only MCP menu tools for a single synthetic restaurant. FAQ data is read from Google Sheets, embedded through OpenAI, indexed in Qdrant, and converted into a grounded Russian answer. Order language is extracted into a strict proposal while deterministic code owns cart mutations, pricing, validation, and confirmation.
 
-Cart/contact checkout state persists in the official checkpoint. M6 creates durable orders and immutable item snapshots, then delivers them idempotently to Google Calendar through a PostgreSQL-backed lifespan worker. M1–M6 are accepted by the owner; M7 Menu/Settings sync/admin is not started.
+Cart/contact checkout state persists in the official checkpoint. M6 creates durable orders and immutable item snapshots, then delivers them idempotently to Google Calendar through a PostgreSQL-backed lifespan worker. P14 evidence is 735 unit PASS plus 22 isolated integration PASS; all required owner LIVE checks, P13 cleanup and final DEV verification are PASS. M1–M7 and technical MVP are owner-accepted; publication, demonstration and educational submission remain separate next-stage work.
 
 ## Architecture
 
@@ -20,6 +22,7 @@ Cart/contact checkout state persists in the official checkpoint. M6 creates dura
 - `app/menu` performs bounded menu search and deterministic integer-minor-unit cart calculation in transaction-level read-only PostgreSQL sessions.
 - `app/catalog_ui` defines the pure five-screen catalog state, renderer, navigation and bounded callback protocol used by the Telegram runtime.
 - `mcp_server` exposes six read-only tools over stdio: `search_menu`, `get_dish`, `calculate_cart`, `list_categories`, `browse_menu`, and `inspect_cart`; `app/mcp` contains the typed adapter and an application-scoped manager that reuses one initialized local child across Telegram operations.
+- `app/admin` provides the optional server-rendered administration, protected manual synchronization and bounded unanswered-question review.
 - PostgreSQL remains the application database; M2 does not use it as a second FAQ index-state store.
 
 See [architecture](docs/ARCHITECTURE.md), [database architecture](docs/DATABASE_ARCHITECTURE.md), [decisions](docs/DECISIONS.md), [development status](docs/DEVELOPMENT_STATUS.md), [project handoff](docs/PROJECT_HANDOFF.md), and the [M5.2 design handoff](docs/M5_2_DESIGN_HANDOFF.md). Later decisions supersede older design-handoff text where they differ.
@@ -62,6 +65,25 @@ openssl rand -hex 32
 Store the output as `THREAD_ID_HMAC_SECRET`; do not reuse the Telegram token. `THREAD_ID_HMAC_KEY_ID=v1` identifies the derivation namespace. Changing either value starts new conversation threads; existing checkpoints are not migrated automatically.
 
 FAQ and Telegram are disabled by default, so ordinary local startup requires neither OpenAI/Google credentials nor a Telegram token. Relevant FAQ settings are:
+
+Admin is also disabled by default. To enable it, set all four values; there are no
+default credentials:
+
+```text
+ADMIN_ENABLED=true
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=<independent printable-ASCII password of at least 12 characters>
+ADMIN_CSRF_SECRET=<independent random secret of at least 32 characters>
+```
+
+`ADMIN_PASSWORD` must use printable ASCII (`U+0020`–`U+007E`): spaces and safe
+ASCII special characters are supported, while Unicode and control characters are
+rejected because FastAPI's HTTP Basic decoder accepts ASCII credentials only.
+Generate values without copying them into shell history, for example with
+`openssl rand -base64 24` for the password and `openssl rand -hex 32` for the
+CSRF secret, then place them only in the ignored environment/secret store. Never
+reuse `THREAD_ID_HMAC_SECRET`, Telegram or OpenAI credentials. Configuration
+errors and Settings repr hide these secret inputs.
 
 Optional dish photos use `MENU_MEDIA_ROOT`. Compose sets it to `/app/static` and
 mounts host `./static` read-only. Put lowercase JPEG/PNG files under
@@ -123,7 +145,7 @@ Run PostgreSQL separately, set `DATABASE_URL` for the host, then:
 
 ```bash
 uv sync --frozen
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 The example `DATABASE_URL` and `QDRANT_URL` use Compose service names (`postgres`, `qdrant`); use host-reachable addresses outside Compose. Apply the migrations below before relying on application tables. If Telegram is enabled, initialize the separate checkpoint schema before starting polling.
@@ -137,7 +159,10 @@ cp .env.example .env
 docker compose up --build
 ```
 
-This starts `backend`, `postgres`, and `qdrant` with persistent volumes. The Compose bind mount uses host path `GOOGLE_CREDENTIALS_PATH` (or `/dev/null` when unset), read-only at the configured container path; credentials are not copied into the image. The MCP server is not a separate Compose service: backend lifespan starts one local stdio child before Telegram polling, reuses it for catalog and order operations, and closes it during shutdown.
+This starts `backend`, `postgres`, and `qdrant` with persistent volumes. By default
+the backend port is published only on `127.0.0.1` through
+`${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-8000}:8000`; remote clients therefore
+cannot use either Admin or host-published health endpoints. The Compose bind mount uses host path `GOOGLE_CREDENTIALS_PATH` (or `/dev/null` when unset), read-only at the configured container path; credentials are not copied into the image. The MCP server is not a separate Compose service: backend lifespan starts one local stdio child before Telegram polling, reuses it for catalog and order operations, and closes it during shutdown.
 
 ```bash
 docker compose config
@@ -173,6 +198,108 @@ python -m scripts.sync_faq --allow-empty-source
 
 Use this flag only after independently confirming that an empty source is intended. The collection metadata point is preserved. The default retrieval threshold is `0.30`, calibrated on the synthetic live FAQ set; re-evaluate it when the dataset or embedding model changes.
 
+## Menu and Settings synchronization (M7.1)
+
+The same Viewer service account and `GOOGLE_SHEETS_SPREADSHEET_ID` are used for worksheets named exactly `Menu` and `Settings`. Google access is read-only and uses finite 5-second connect / 15-second read HTTP timeouts. The runtime never queries Sheets: each explicit command first loads and validates the complete snapshot, then opens one PostgreSQL transaction. Confirm the target `DATABASE_URL` independently; do not point these commands at a working restaurant database without owner approval.
+
+`Menu` exact headers are:
+
+```text
+id,name,description,category,ingredients,allergens,dietary_tags,price_minor,available,image_path
+```
+
+`id`, `name`, `category`, `ingredients`, `price_minor`, and `available` are required. Lists use semicolons with no empty elements. `description`, `allergens`, `dietary_tags`, and `image_path` may be empty. CSV duplicate headers, short/long rows and missing cells are rejected. `price_minor` is canonical non-negative EUR cents such as `350`, never a decimal or localized money display, and cannot exceed PostgreSQL `INTEGER` maximum `2147483647`. Boolean accepts only actual booleans or case-insensitive `true/false`, `1/0`, `yes/no`. An image reference, when present, must match the existing `dishes/safe_name.jpg|jpeg|png` contract; no image is downloaded or externally checked.
+
+`Settings` exact headers are `key,value` and the source must contain exactly these six unique keys: `restaurant_timezone`, `delivery_schedule`, `delivery_slot_step_minutes`, `delivery_min_lead_minutes`, `delivery_booking_horizon_days`, and `delivery_fee_minor`. Timezone, weekly JSON schedule and numeric values use the existing runtime validators; `delivery_fee_minor` also cannot exceed PostgreSQL `INTEGER` maximum `2147483647`. Unknown, duplicate, missing, localized, or ambiguous values reject the whole snapshot. A changed value receives a new timezone-aware `updated_at`; an unchanged value preserves its timestamp.
+
+Import [fixtures/menu.csv](fixtures/menu.csv) into `Menu` and [fixtures/settings.csv](fixtures/settings.csv) into `Settings` as UTF-8 comma-separated files. Format identifier, integer, boolean and Settings value columns as plain text to prevent locale conversion. Verify the exact headers and that `delivery_schedule` remains one JSON cell. These are demonstrational DEV values, including delivery fee `350`; they are not production restaurant configuration. The owner creates/populates the real Sheet manually.
+
+Run independent live-source synchronization:
+
+```bash
+python -m scripts.sync_menu
+python -m scripts.sync_settings
+```
+
+Run Google-free fixture mode against a confirmed disposable/development database:
+
+```bash
+python -m scripts.sync_menu --fixture fixtures/menu.csv
+python -m scripts.sync_settings --fixture fixtures/settings.csv
+```
+
+Success prints safe JSON counts (`read`, `created`, `updated`, `deactivated`, `unchanged`, as applicable) and exits zero. Validation/DB failure exits nonzero without partial commit, credentials, DSN, raw Google response, or stack trace. `Menu` is a complete authoritative snapshot, never a partial patch: empty source is rejected, and every existing row omitted from a valid nonempty source becomes unavailable. This can deactivate dishes during a partial upload. Physical deletion is prohibited; returning the same ID restores the existing UUID, preserving historical references. Repeating an unchanged sync creates no duplicates or needless updates. Sheets outage leaves previously synchronized PostgreSQL data usable and does not require backend restart.
+
+Targeted checks are one-line commands:
+
+```bash
+.venv/bin/pytest -q tests/unit/test_m7_synchronization.py
+TEST_DATABASE_URL=postgresql+asyncpg://USER:PASSWORD@HOST:5432/restaurant_test_m7 .venv/bin/pytest -q tests/integration/test_m7_synchronization_postgres.py
+.venv/bin/python -m compileall -q app/synchronization scripts/sync_menu.py scripts/sync_settings.py
+```
+
+The integration database must be isolated, migrated to `0004`, and have `test` in its name.
+
+## Administration and FAQ completion (M7.2)
+
+When explicitly enabled, open `http://127.0.0.1:8000/admin`. The same Basic Auth
+credentials protect the panel, every sync POST and `/admin/unanswered`. The panel
+links to the configured Sheet and provides independent POST forms for FAQ, Menu
+and Settings. Each form carries an action-bound signed CSRF token valid for 15
+minutes. GET and unsupported methods never synchronize. HTML is server-rendered,
+escaped, JavaScript-free and returned with no-store, content-type, frame, CSP and
+referrer protections.
+
+Google Sheets is the editing interface. Synchronization is manual and successful
+changes are used without a backend restart. FAQ retains the empty-active-source
+guard and Admin never exposes the CLI `--allow-empty-source` override. Menu is a
+complete authoritative snapshot: an empty source is rejected and omitted rows
+become unavailable. Settings requires all six approved keys. The panel reports
+only safe status categories and service counters; it never renders raw external
+bodies, source values, credentials or tracebacks. Existing CLI commands remain
+available:
+
+```bash
+python -m scripts.sync_faq
+python -m scripts.sync_menu
+python -m scripts.sync_settings
+```
+
+Menu and Settings retain their PostgreSQL transaction guarantees. FAQ uses Qdrant
+ordering safeguards but is not a PostgreSQL transaction, so a failed FAQ sync is
+not presented as a guaranteed full rollback; inspect safe metadata before retrying.
+
+One process-local gate permits only one Admin synchronization at a time; a second
+request receives HTTP 409. The gate is retained until an underlying operation
+finishes even if its request is cancelled. It is not a distributed or cross-process
+lock and does not cover CLI commands. For MVP operation, never run an Admin sync
+and any sync CLI concurrently. Existing PostgreSQL advisory locks remain in force,
+but cross-process FAQ synchronization safety is not claimed.
+
+Actual FAQ fallback/unavailable/error outcomes add one `pending` row to the
+existing `unanswered_questions` table without changing the user response.
+Successful answers, clarification, catalog/order paths and graph replay do not.
+`/admin/unanswered` shows only the latest 100 records, newest first, and is
+read-only. Common email, phone, contact-introduction, Telegram-handle and token
+patterns replace the whole stored text with a fixed marker; malformed, empty or
+over-500-character input receives a separate unsafe marker. Original controls,
+DEL/C1 controls and invisible Unicode formatting characters also receive that
+marker before whitespace normalization. This deterministic
+detection is conservative but cannot guarantee recognition or anonymization of
+arbitrary names, addresses or other PII in free text.
+
+Every FAQ outcome emits one structured metadata event with fixed category/route,
+enumerated outcome and reason, random correlation ID and persistence result. It
+does not include raw question, answer, retrieved context, Telegram/thread identity
+or order data. A persistence failure is logged by exception type only and never
+blocks the existing safe FAQ fallback.
+
+Basic Auth must not be exposed over remote plaintext HTTP. Nonlocal deployment is
+supported only behind correctly configured HTTPS termination and trusted proxy/network
+policy. The application intentionally does not trust arbitrary client-supplied
+`X-Forwarded-*` headers as proof of TLS. Do not set `APP_BIND_HOST=0.0.0.0` merely
+to obtain remote access; provide reviewed TLS and proxy trust configuration first.
+
 ## Migrations
 
 Migrations never run at application startup:
@@ -194,7 +321,7 @@ docker compose run --rm --no-deps backend \
 
 The command is repeatable and protected by a PostgreSQL advisory lock. It creates/updates `checkpoint_migrations`, `checkpoints`, `checkpoint_blobs`, and `checkpoint_writes`. It is deliberately separate from application Alembic migrations and is never executed automatically at backend startup.
 
-Migration `0002` adds explicit `menu_items.dietary_tags TEXT[] NOT NULL DEFAULT '{}'`. Apply it through the normal explicit Alembic command before using M4 tools against a database. Dietary tags are source data; they are never inferred from ingredients or allergens. The matching Google Sheets Menu column and synchronization remain M7 work.
+Migration `0002` adds explicit `menu_items.dietary_tags TEXT[] NOT NULL DEFAULT '{}'`. Apply it through the normal explicit Alembic command before using M4 tools against a database. Dietary tags are source data; they are never inferred from ingredients or allergens. M7.1 imports the explicit Google Sheets Menu column without a new migration.
 
 Migration `0003` adds nullable `menu_items.image_path VARCHAR(255)`. It stores only
 a relative logical reference such as `dishes/bruschetta_tomatoes.jpg`; files and
@@ -267,7 +394,7 @@ uv run python -m scripts.seed_settings
 # or: docker compose exec backend /app/.venv/bin/python -m scripts.seed_settings
 ```
 
-The command uses `ON CONFLICT DO NOTHING`: it preserves all existing values and never inserts or updates `delivery_fee_minor`. Its weekly schedule is demonstrational, not confirmed restaurant delivery hours. M5.2-A4 does not use Google Sheets Settings or implement M7 sync. ASAP and manual selection both save a concrete timezone-aware timestamp and require **Подтвердить время / Выбрать другое время** before a fresh summary.
+The command uses `ON CONFLICT DO NOTHING`: it preserves all existing values and never inserts or updates `delivery_fee_minor`. Its weekly schedule is demonstrational, not confirmed restaurant delivery hours. M7.1 Settings sync is a separate explicit production-shaped operation and does not change these DEV seed semantics. ASAP and manual selection both save a concrete timezone-aware timestamp and require **Подтвердить время / Выбрать другое время** before a fresh summary.
 
 The final summary has revision- and independent-session-bound inline actions: **Подтвердить / Изменить / Отменить заказ**. Checkout can be explicitly suspended into the catalog, cart, or FAQ without losing validated fields. FAQ mode is entered only by its session-bound button and supports multiple questions until explicit **Вернуться к оформлению**. Cart changes during suspension invalidate the quote but preserve contacts. Every rendered summary has a fresh opaque session ID, so buttons from an older summary cannot confirm, edit, or cancel after navigation and return. Edit offers cart, name, phone, address, time, and fresh-summary choices; time editing reuses the bounded date/slot button picker. A real change invalidates the previous quote and requires explicit confirmation again. Cancel requires a second destructive confirmation.
 
@@ -353,10 +480,10 @@ Live Google Sheets/OpenAI/Qdrant verification has passed on synthetic FAQ data, 
 
 ## Current status
 
-M1–M6 are accepted under D78 / ADR-048. Final M6 evidence reported by the owner: 624 unit PASS, 20 isolated PostgreSQL/Qdrant integration PASS, and 45/45 Telegram/Google Calendar LIVE PASS; schema revision is `0004`. Current confirmation creates a durable order/job, while Google Calendar delivery remains asynchronous and idempotent. M7 is not started.
+M1–M6 are accepted under D78 / ADR-048; M7.1 and M7.2 are incrementally accepted by the owner. M7.3 automated regression is PASS, but Owner LIVE acceptance remains required; M7 is not accepted and schema revision remains `0004`.
 
 The accepted Low MVP limitation UX-A5-04 is that an incomplete named-dish viewing request may return a correct one-item list rather than a photo card. FEATURE-01/02, checkpoint retention/pruning, multi-instance locking, ambiguous free-text PII and Telegram delivery/keyboard visibility remain backlog or residual risks. Acceptance is for the agreed MVP scope, not a production-readiness claim.
 
 ## Next milestones
 
-The next activity is M7 design and owner approval. Do not implement M7 without a separately approved task.
+The next activity is owner review of M7.2. Do not start M7.3 automatically; its full regression and LIVE acceptance require separate authorization.

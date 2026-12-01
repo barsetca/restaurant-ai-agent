@@ -486,8 +486,29 @@ def _response_markup(result: AgentResponse) -> InlineKeyboardMarkup | None:
             ]
         )
     if result.order_stage == "editing_cart":
+        checkout_session_id = result.checkout_session_id
+        rows = [[_button("Вернуться к итогу", "return_summary", revision)]]
+        if checkout_session_id is not None:
+            rows.extend(
+                [
+                    [
+                        _button("Меню", "suspend_menu", revision, checkout_session_id),
+                        _button(
+                            "Корзина", "suspend_cart", revision, checkout_session_id
+                        ),
+                    ],
+                    [
+                        _button(
+                            "Отменить оформление",
+                            "cancel_checkout",
+                            revision,
+                            checkout_session_id,
+                        )
+                    ],
+                ]
+            )
         return InlineKeyboardMarkup(
-            [[_button("Вернуться к итогу", "return_summary", revision)]]
+            rows
         )
     if result.order_stage == "awaiting_cancel_confirmation":
         confirmation_id = result.destructive_confirmation_id
@@ -685,7 +706,7 @@ async def _serialized_agent_delivery(
         if callable(suppress_response) and suppress_response(result):
             return object()
         contextual_markup = _response_markup(result)
-        return await safe_send_reply(
+        delivered = await safe_send_reply(
             target,
             result.text,
             reply_markup=contextual_markup or global_navigation_markup(),
@@ -694,6 +715,18 @@ async def _serialized_agent_delivery(
             else None,
             operation=operation,
         )
+        if (
+            delivered
+            and result.error_code == "item_unavailable"
+            and result.order_stage == "editing_cart"
+        ):
+            await safe_send_reply(
+                target,
+                "Для редактирования корзины также доступны кнопки «🍽 Меню» и «🛒 Корзина».",
+                reply_markup=global_navigation_markup(),
+                operation="checkout_recovery_keyboard",
+            )
+        return delivered
 
     try:
         return await service.handle_message_result_and_deliver(

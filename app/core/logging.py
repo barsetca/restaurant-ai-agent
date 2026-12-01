@@ -189,6 +189,8 @@ class JsonFormatter(logging.Formatter):
             "llm_response_json",
             "final_route",
             "fallback_reason",
+            "event_category",
+            "persistence_result",
         ):
             value = getattr(record, field, None)
             if value is not None:

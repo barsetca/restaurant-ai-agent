@@ -12,10 +12,12 @@ from app.agent.service import AgentService
 from app.bot.catalog_runtime import _mutate_cart
 from app.catalog_ui.models import CatalogAction, CatalogActionKind
 from app.menu.contracts import (
+    CartInspection,
     CartLine,
     CartQuote,
     DishDetail,
     DishSummary,
+    InspectedCartItem,
     MenuSearchResult,
 )
 from app.orders.cart import CartOperationError, add_items
@@ -41,6 +43,7 @@ from app.orders.dialog import (
 from app.orders.delivery_slots import DeliverySettings
 from app.orders.intent import deterministic_intent, safe_extract
 from app.orders.settings import OrderSettingsError
+from app.mcp.client import MenuMcpToolError
 from app.orders.placement import PlacementResult
 
 
@@ -3171,6 +3174,87 @@ async def test_missing_item_in_batch_never_partially_changes_cart() -> None:
     )
     assert result["error_code"] == "dish_not_found"
     assert "cart" not in result
+
+
+@pytest.mark.asyncio
+async def test_dish_ingredients_use_menu_and_missing_dish_never_falls_back_to_faq() -> None:
+    current = dish("Борщ")
+    current = current.model_copy(update={"ingredients": ["свёкла", "капуста"]})
+    order = dialog(FakeMenu([current]))
+    known = await order.handle(
+        {
+            "order_stage": "idle",
+            "cart": [],
+            "action_proposal": OrderIntentProposal(
+                action="dish_info",
+                items=[{"name": "борщ"}],
+                dish_info_mode="ingredients",
+            ).model_dump(mode="json"),
+        }
+    )
+    missing = await order.handle(
+        {
+            "order_stage": "idle",
+            "cart": [],
+            "action_proposal": OrderIntentProposal(
+                action="dish_info",
+                items=[{"name": "несуществующее блюдо"}],
+                dish_info_mode="ingredients",
+            ).model_dump(mode="json"),
+        }
+    )
+    assert "свёкла, капуста" in known["response"]
+    assert known["error_code"] is None
+    assert missing["error_code"] == "dish_not_found"
+    assert "FAQ" not in missing["response"]
+
+
+@pytest.mark.asyncio
+async def test_resume_checkout_reuses_unavailable_cart_recovery_after_quote_error() -> None:
+    unavailable = dish("Домашний лимонад", available=False)
+    espresso = dish("Эспрессо", price=300)
+
+    class ResumeMenu(FakeMenu):
+        async def calculate_cart(self, items):
+            del items
+            raise MenuMcpToolError("synthetic")
+
+        async def inspect_cart(self, items):
+            return CartInspection(
+                items=[
+                    InspectedCartItem(
+                        dish_id=item.dish_id,
+                        name=self.dishes[item.dish_id].name,
+                        quantity=item.quantity,
+                        unit_price_minor=self.dishes[item.dish_id].price_minor,
+                        line_total_minor=item.quantity * self.dishes[item.dish_id].price_minor,
+                        available=self.dishes[item.dish_id].available,
+                        missing=False,
+                    )
+                    for item in items
+                ],
+                available_subtotal_minor=espresso.price_minor,
+                has_unavailable_items=True,
+            )
+
+    order = dialog(ResumeMenu([unavailable, espresso]))
+    state = {
+        "order_stage": "awaiting_confirmation",
+        "checkout_suspended": True,
+        "checkout_return_stage": "awaiting_confirmation",
+        "cart": [
+            {"dish_id": str(unavailable.dish_id), "quantity": 1},
+            {"dish_id": str(espresso.dish_id), "quantity": 1},
+        ],
+        "contacts": {"customer_name": "Иван Тестов", "phone": "+34600000001", "address": "Calle 1", "requested_at": "2026-11-18T14:00:00+01:00"},
+        "draft_revision": 3,
+    }
+    recovered = await order._resume_checkout(state)
+    assert recovered["order_stage"] == "editing_cart"
+    assert recovered["error_code"] == "item_unavailable"
+    assert "Домашний лимонад" in recovered["response"]
+    assert recovered["placement_confirmation_key"] is None
+    assert recovered["checkout_suspended"] is False
 
 
 @pytest.mark.asyncio

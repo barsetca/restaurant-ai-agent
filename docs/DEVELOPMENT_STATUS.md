@@ -1,5 +1,137 @@
 # Development Status — Restaurant AI Agent
 
+## 115 — Final Owner Acceptance Recording — 2026-12-01
+
+**M1–M7 ACCEPTED / TECHNICAL MVP ACCEPTED / DEVELOPMENT COMPLETE.** Owner officially approved D121/ADR-056 on 2026-12-01: M7.3, M7 and the technical MVP are ACCEPTED. All mandatory Owner LIVE checks are PASS; P13 cleanup and final DEV verification are PASS; known functional blockers are absent. This records technical acceptance only: project publication, demonstration and educational submission remain separate work.
+
+Automated evidence remains two distinct runs: P14.2 **735 passed, 0 failed, 0 skipped, 20 known PTBUserWarning, 6.84s, exit 0** and P14.4 **22 passed, 0 failed, 0 skipped, 0 warnings, 23.49s, exit 0**; combined evidence is **757 PASS**, not one merged execution. Required owner LIVE: F01–F07, P12 LIVE-E, UX10 `7/7`, UX05 `7/7`, synchronization `9/9`, and UX04 are PASS. P13 owner cleanup and final DEV verification are PASS: synthetic Calendar events, 19 approved PostgreSQL records and one FAQ source/index record were removed; original data, 15 photo SHA256 values, Sheets/control-plane state and infrastructure baseline were preserved.
+
+Final DEV baseline confirmed by owner: Alembic `0004`; Menu `15` (`14` available/`1` unavailable); Orders/Items/Calendar jobs/Unanswered `6/9/6/0`; active Qdrant FAQ `9`; Sheets FAQ/Menu/Settings `10/15/6`; PostgreSQL settings `6`; delivery `350/60/30/7/Europe/Madrid` and P0 weekly schedule; `gpt-4.1`; Admin enabled; backend `127.0.0.1:8000`; live/ready `200`. Checkpoint storage was deliberately not cleaned, so historical synthetic conversation traces are not claimed removed. `app/` and `tests/` match snapshot 113 apart from ignored `__pycache__`; no code/test change occurred. Static `git diff --check` PASS.
+
+Deferred/accepted limitations remain owner-confirmed: UX01, UX03/D119, UX08, FEATURE-01, FEATURE-02, QA-35 formatting debt, known PTBUserWarning, checkpoint retention/pruning, residual free-text PII risk, single-instance deployment, no asynchronous Telegram Calendar-status notification, and other historic backlog. UX09 keeps LIVE evidence for confirmed fallback cases separate from automated-only technical fallback evidence. Comparative/final LLM evaluation remains **43/44**, not 44/44. D81 and D92 remain approved deviations from original educational requirements. Next stage is separate preparation for publication, demonstration and educational submission.
+
+## M7.3-P14.4 Final Full Integration Regression — 2026-12-01
+
+**FINAL AUTOMATED REGRESSION PASS / ALL OWNER LIVE CHECKS PASS / P13 CLEANUP AND FINAL MVP ACCEPTANCE REQUIRED.** Owner evidence: P14.2 full unit **735 passed, 0 failed, 0 skipped, 20 known PTBUserWarning, 6.84s, exit 0**; P14.3-A UX10 LIVE **7/7 PASS**; P14.3-B UX05 LIVE **7/7 PASS** and UX04 works; P14.3-C source synchronization LIVE **9/9 PASS** (three sources synchronized, invalid price rejected, PostgreSQL preserved, Google Sheets restored). D120 remains active: UX03 is deferred to backlog.
+
+The initial P14.4 pre-check stopped correctly because it used stale baseline `10` unanswered questions (actual/approved: `11`) and incorrectly looked for a non-existent `dish_photos` table. Owner confirmed the additional pending restaurant-domain question and the correct image storage (`static/dishes`, `menu_items.image_path`): 15 files, 16 menu rows/15 image links, and P0 SHA256 verification of all 15 originals. Resumed pre/post checks match: schema `0004`; menu `16/14 available/2 unavailable`; lemonade `450/true`; espresso `300/true`; Orders/Items/Calendar jobs/Unanswered `8/12/8/11`; delivery `350/60/30/7/Europe/Madrid`; photos `15`; links `16/15`. Owner-confirmed Admin enabled and `gpt-4.1` remain unchanged.
+
+Integration collection: **22**. Isolated migration database group: **2 passed, 0 failed, 0 skipped, 4.37s, exit 0**. Isolated remaining group: **20 passed, 0 failed, 0 skipped, 19.12s, exit 0**. Total: **22 passed, 0 failed, 0 skipped, 0 warnings, 23.49s, exit 0**. Three new disposable PostgreSQL databases `restaurant_test_m7_3_p14_4_20261201_*` and dynamically-created `faq_test_*` Qdrant collections were removed; cleanup checks return `0` and `none`. No working database, working Qdrant collection, Sheets, Calendar, Telegram, `.env`, backend or synthetic LIVE data was changed.
+
+Static checks PASS: `compileall`, `ruff check app tests scripts`, `git diff --check`, `uv lock --check`, `docker compose config --quiet`. Ruff is available as project CLI, not inside `.venv`; the final command used the available CLI. Combined automated evidence is **757 passed** (owner P14.2 unit 735 + P14.4 integration 22), with no failures/skips; do not treat this as M7/MVP acceptance. Next authorized step: P13 cleanup and final owner MVP acceptance. Report/snapshot: `history/113_M7_3_P14_4_final_integration_regression_report.md` and matching ZIP.
+
+## M7.3-A5.3 Final MVP Stabilization — 2026-12-01
+
+**STABILIZED / UX03 DEFERRED / TARGETED VERIFICATION PASS / OWNER FINAL REGRESSION AND LIVE ACCEPTANCE REQUIRED.** D120 supersedes the incomplete A5/A5.1 claims: UX03/D119 and QA-109-01–04 are DEFERRED / NOT RESOLVED; A5.2 is PARTIAL / DEFERRED. Four validation files were restored to snapshot 108 behavior, `ValidationDiagnostic` was removed, and Admin validation rendering returned to the verified generic safe message. UX04 remains intact; UX05 and UX10 remain implemented and require owner LIVE. Targeted: **221 passed, 20 PTBUserWarning, 3.78s, exit 0**. Compile, Ruff, diff, lock and Compose checks PASS.
+
+## M7.3-A5.1 Actionable Validation Diagnostics — 2026-12-01
+
+**IMPLEMENTED / QA-109-01–04 RESOLVED / TARGETED VERIFICATION PASS / OWNER FINAL UX ACCEPTANCE REQUIRED.** D119 now consumes structured validation metadata rather than parsing exception text. The contract carries source, optional row/ID/key/field, reason code and controlled explanation; unsafe IDs are omitted. Targeted Admin/synchronization tests: **69 passed, 0 failed, 0 skipped, 0 warnings, 2.76s, exit 0**; Ruff and diff check PASS. Full regression/integration not run by scope.
+
+## M7.3-A5 Final UX Corrections & Cleanup Preparation — 2026-12-01
+
+**IMPLEMENTED / TARGETED VERIFICATION PASS / OWNER FINAL UX ACCEPTANCE AND REGRESSION REQUIRED.** Owner reports P12 LIVE-E PASS. D117 changes only stale-callback text to direct users to the existing persistent Menu button. D118 renders rejected Admin sync POSTs as protected HTML while retaining status codes and CSRF/security behavior. D119 renders allowlisted source-validation facts without raw source values/exception text; technical errors remain generic.
+
+Targeted unit command: **224 passed, 20 PTBUserWarning, 3.90s, exit 0**. Compile, Ruff lint, diff check, lock and Compose config PASS. No isolated integration run was needed: validation remains before existing transaction boundaries and sync algorithms are unchanged. P13 preparation is read-only; no cleanup was performed.
+
+## M7.3-P11.1-C Final Integration Regression — 2026-12-01
+
+**M7.3 — FINAL AUTOMATED REGRESSION PASS / OWNER LIVE-E AND FINAL CLEANUP REQUIRED.** Owner evidence after report 107 is retained: full unit **734 passed, 0 failed, 0 skipped, 20 PTBUserWarning, 6.89s, exit 0**; UX04 Admin Sync Feedback is **OWNER LIVE ACCEPTED for MVP**; post-sync record-count control is PASS. Browser error-path LIVE verification was not separately performed; automated tests cover those scenarios.
+
+This iteration collected **22 integration tests**. Isolated migration group: **2 passed, 0 failed, 0 skipped, 0 warnings, 4.96s, exit 0**. Isolated remaining group: **20 passed, 0 failed, 0 skipped, 0 warnings, 20.98s, exit 0**. Total: **22 passed, 0 failed, 0 skipped, 0 warnings, 25.94s, exit 0**. Three temporary PostgreSQL databases whose names contained `test` were created; a separate empty migration database was used, the business/checkpoint targets were migrated to `0004`, and test URLs never named `restaurant`. Qdrant used only dynamically generated `faq_test_*` collections. Cleanup confirms zero iteration databases and no remaining `faq_test_*` collection.
+
+Pre/post read-only DEV baseline matches exactly: `0004`; Menu `16/14 available/2 unavailable`; lemonade `450/true`; espresso `300/true`; Orders/Items/Calendar jobs/Unanswered `7/10/7/10`; delivery `350/60/30/7/Europe/Madrid` and original weekly schedule; 15 images; `gpt-4.1`; Admin enabled. Existing backend/postgres/qdrant remain running and were not recreated. No tests contacted real Telegram, Google Sheets, Google Calendar or OpenAI; remote non-mutation is evidenced by mocked/local test boundaries rather than remote inspection. `.env` was not modified. M7/MVP remain not accepted; do not start P12/P13 automatically.
+
+## M7.3-P11.1-D Remaining Regression Contract Alignment — 2026-12-01
+
+**IMPLEMENTED / TARGETED TESTS PASS / OWNER FULL UNIT REGRESSION REQUIRED.** Owner extended D114 to three stale test contracts. T01 now models the D106 typed semantic contract: only `UnsupportedOutcome(information_domain="restaurant_information")` routes an in-scope restaurant question to FAQ; a legacy/default `UnsupportedOutcome` remains `uncertain` and routes unknown. T02/T03 now explicitly declare `restaurant_action` for `view_cart` and `search_menu` transport fixtures and assert the same typed outcome, preserving the selector/item checks.
+
+Targeted command `.venv/bin/python -m pytest -q tests/unit/test_m7_3_a1_corrections.py tests/unit/test_order_context.py` → **60 passed, 0 failed, 0 skipped, 0 warnings, 2.49s, exit 0**. `ruff check app tests scripts` and `git diff --check` PASS (exit 0). Production code, Admin/UX04, schema, dependencies, runtime data and external services were not changed; integration and complete unit regression were not run by this iteration.
+
+Owner-local evidence is retained without reclassification: `test_catalog_media_async.py` **2 passed, 0.05s, exit 0**; full unit **731 passed, 3 failed, 20 warnings, 6.90s, exit 1**. The three failures are corrected here, but only the owner may rerun and establish the next complete-unit result. M7 remains open.
+
+## M7.3-P11.1 Final Regression Alignment & Admin Sync Feedback — 2026-12-01
+
+**IMPLEMENTED / TARGETED PASS / FULL REGRESSION INCOMPLETE.** Owner-approved D114 aligns the two historical persistence assertions with the established D107 production contract; the mandated reproducer is **30 passed**. D115 fixes all three Ruff lint findings; `ruff check app tests scripts` is **PASS**. D116 adds nonce-protected progressive enhancement to the existing server-rendered Admin forms: immediate labelled progress feedback, one-submit protection, all-button disabling, accessible status/spinner, BFCache reset, and server-measured UTC completion time/duration. It preserves the endpoints, Basic Auth, CSRF, gate, status codes and non-JavaScript form submission. The server context does not safely expose the restaurant timezone, so the completion timestamp is explicitly UTC.
+
+Targeted unit checks: 30 PASS (D114 reproducer) and 65 PASS (Admin + synchronization). The UX04 tests cover initial markup, fixed nonce/CSP wiring, success for all three actions, validation/technical/busy/security and existing endpoint behavior through the existing Admin suite. No browser runner is installed; actual before-response browser state remains OWNER LIVE verification, not claimed as a browser test.
+
+Unit collection is **734**. Full `tests/unit` was executed with an explicit `timeout 180s`, but did not complete (exit 124): it reached the existing `tests/unit/test_catalog_media_async.py::test_resolver_runs_worker_off_loop_and_keeps_loop_available` and then stalled; that test also times out when run alone for 30 seconds. This is outside D114–D116 and was not changed. Therefore full unit is **INCOMPLETE/FAIL**, and integration is **NOT RUN** under the stop rule; no test database or Qdrant collection was created.
+
+Static checks: compileall, Alembic `0004`, diff check, lock check, Compose config and Ruff lint PASS. `ruff format --check app tests scripts` remains FAIL with **24 files** listed in report 106; it is deferred formatting debt under D115. Final aggregate-only DEV preservation check remained `16/14 menu, 7 orders, 10 order items, 7 calendar jobs, 10 unanswered`; no working data was mutated.
+
+## M7.3-P11 Final Automated Regression — 2026-12-01
+
+**M7.3-P11 — FINAL AUTOMATED REGRESSION FAIL / OWNER LIVE-E AND FINAL CLEANUP BLOCKED.** The owner recorded LIVE PASS for P9.0, P9.1, P9.2, P10-A, P10-B after M7.3-A4, and F01–F07. This is owner LIVE evidence, not automated evidence. D113/M7.3-A4 is owner-verified: checkout resume recovery has been confirmed LIVE. M7 and MVP remain **not accepted**; P12 and P13 also remain required.
+
+Read-only DEV preflight matches the expected baseline: Alembic `0004`; Menu `16/14 available/2 unavailable`; 15 original dish images; lemonade `450/true`; espresso `300/true`; Orders/Items/Calendar jobs/Unanswered `7/10/7/10`; delivery fee/lead/step/horizon/timezone `350/60/30/7/Europe/Madrid`; the restored weekly schedule is present. Backend, PostgreSQL and Qdrant were running and were not recreated. No working data, `.env`, Sheets, Calendar, Telegram, OpenAI, or Qdrant collection was changed.
+
+Full-unit command `.venv/bin/python -m pytest -q tests/unit` collected **730** tests but failed before completion. Its first two confirmed failures are both in `tests/unit/test_agent_persistence.py`: an FAQ exception now returns `TECHNICAL_FALLBACK_MESSAGE` instead of `FALLBACK_MESSAGE`; unsupported `!!!` now returns the new restaurant-capabilities message instead of `FALLBACK_MESSAGE`. The focused reproducer is **28 passed, 2 failed**. This is a regression against report 097’s 708 PASS (the collection grew by 22); no code/test change was made to force a PASS. Preliminary classification: production-contract versus historical test expectation, introduced in uncommitted M7.2/M7.3 changes to `app/agent/graph.py`; owner decision is required before correction.
+
+Integration regression is **NOT RUN**, not PASS: P11 requires stopping on the blocking unit FAIL, so no disposable PostgreSQL databases or `faq_test_*` collections were created. `compileall`, Alembic heads, `git diff --check`, `uv lock --check`, and `docker compose config --quiet` PASS. Ruff check FAIL: 3 lint errors; Ruff format check FAIL: 30 files would be reformatted. These are recorded without automatic cleanup. Report and safe snapshot: `history/105_M7_3_final_automated_regression_report.md`, `history/105_M7_3_final_automated_regression_snapshot.zip`.
+
+## M7.3-A2 Final LIVE Retest Corrections — 2026-11-30
+
+**M7.3-A2 — IMPLEMENTED / TARGETED AUTOMATED TESTS PASS / OWNER LIVE RETEST REQUIRED.** D102–D105 supersede the A1 retest status only for the affected scenarios; M7.3, M7 and MVP remain **not accepted**. The bounded information-domain verifier prevents clear restaurant questions from becoming order clarifications and blocks outside-domain FAQ routing. Invalid typed delivery payloads receive one repair retry. Unavailable-cart recovery also covers return-to-summary and reconciliation, retains cart/contacts, invalidates old authority, and renders usable Menu/Cart controls.
+
+Targeted verification: **244 PASS / 20 known PTB synthetic-update warnings**. Included: FAQ/domain routing, delivery payload retry/fail-closed behavior, dialog/cart recovery, Telegram callback/UI flow, FAQ Telegram, order context and existing A1 cases. `compileall`, Alembic head, Compose config, diff check and full regression are pending final verification; PostgreSQL integration is not run because no persistence/schema/transaction boundary changed. Owner steps: `docs/M7_3_A2_OWNER_LIVE_RETEST.md`; report: `history/099_M7_3_A2_final_live_retest_corrections_report.md`.
+
+## M7.3-A1 Final LIVE Acceptance Corrections — 2026-11-30
+
+**M7.3-A1 — IMPLEMENTED / TARGETED AUTOMATED TESTS PASS / OWNER LIVE RETEST REQUIRED.** Owner-approved D96–D101 are implemented in the agreed scope. M1–M6, M7.1 and M7.2 remain ACCEPTED; M7.3, M7 and MVP remain **not accepted**. Owner LIVE-A–D evidence is recorded; LIVE-E is deferred until corrections, targeted owner retest and final regression are complete.
+
+F01/F02 refine the semantic classifier contract so restaurant information is routed by intent rather than presumed FAQ coverage; a typed `restaurant_information_request` unsupported outcome is the only controlled fallback into the existing FAQ path. Unrelated `unknown` remains outside FAQ, while the existing observer, sanitizer, privacy guard and one-record-per-fallback persistence remain unchanged. F03 adds typed read-only `delivery_info` topics backed on every request by `OrderSettingsRepository` and the existing Delivery Slots Calculator; PostgreSQL values bypass FAQ, and repository failure cannot fall back to stale FAQ. F04 catches only `MenuMcpToolError` during confirmation quote refresh, calls existing `inspect_cart`, and enters existing cart editing only when unavailable/missing items are authoritatively confirmed. Contacts/cart are retained, quote/summary/old confirmation authority are invalidated, and D76 is checked before this path.
+
+UX-06 now places an explicit cost-change warning before the updated summary for both fingerprint and placement-service reconfirmation paths; Telegram handler tests verify actual delivered text and HTML mode for menu-price and delivery-fee changes. UX-02 adds `target="_blank" rel="noopener noreferrer"` to the escaped Sheets link. UX-01/03/04/05 remain deferred backlog and were not implemented. Schema and Alembic remain `0004`; no migration, table, dependency, MCP contract, placement transaction or working-environment mutation was made.
+
+Targeted unit verification: **450 PASS / 19 known PTB synthetic-update warnings** across the changed components and directly related FAQ, privacy, Menu/Order routing, delivery slots, checkout, Telegram rendering, Admin and D76 regressions. `compileall`, `git diff --check`, `alembic heads` and escalated read-only `docker compose config -q` PASS. The first sandboxed Compose attempt was blocked by Snap launcher permissions; the required read-only rerun succeeded outside the sandbox. Ruff is NOT RUN because it is not installed in `.venv`. PostgreSQL integration is NOT RUN because A1 changes no persistence/schema/transaction boundary; existing isolated M7.2 unanswered persistence and M6/M7 placement/sync integration remain applicable. Full regression is intentionally PENDING under D101.
+
+Next: Code Review snapshot → Owner executes `docs/M7_3_A1_OWNER_LIVE_RETEST.md` → Final Automated Regression → LIVE-E → controlled cleanup → Final Owner Acceptance.
+
+## M7.3 Final Automated Regression & Owner LIVE Preparation — 2026-11-27
+
+**M7.3 — AUTOMATED REGRESSION PASS / OWNER LIVE ACCEPTANCE REQUIRED.** Owner acceptance of M7.2 is recorded. M1–M6, M7.1 and M7.2 remain ACCEPTED; M7 and MVP remain **not accepted** pending Owner LIVE-A–E.
+
+Preflight confirmed the uncommitted M7.1/M7.2 working-tree baseline over `a42a971`, Python 3.12.12, `.venv`, `uv.lock`, Alembic `0004 (head)`, fixtures, media and test contracts. Full unit regression: **708 passed, 0 failed, 0 skipped, 18 warnings, 6.04s**. Seventeen are accepted PTB synthetic-update warnings; one `PytestCacheWarning` is a read-only test-runner mount artifact. Full integration regression: **22 passed, 0 failed, 0 skipped, 1 warning, 22.16s**; its sole warning has the same runner-only cause. The suite used three new disposable databases (schema, checkpoint, MCP) and unique `faq_test_*` Qdrant collection; all DBs and temporary runners were removed and cleanup verified.
+
+`compileall`, `alembic heads`, `git diff --check`, and `docker compose config -q` PASS. Ruff/formatter is NOT RUN because Ruff is absent from `.venv`. Compose source defaults to loopback, but the existing backend is actually bound `0.0.0.0:8000` (health endpoints 200). It was not restarted/recreated; Owner must remediate/recreate only backend with `APP_BIND_HOST=127.0.0.1` before Admin LIVE. No working DB, Qdrant data, Sheets, Telegram, Calendar, `.env` or backend configuration was changed.
+
+The 41-requirement matrix and I01–I08 evidence are in `docs/M7_DESIGN_HANDOFF.md`; owner steps are in `docs/M7_3_OWNER_LIVE_RUNBOOK.md`. Next step: owner executes LIVE-A–E on separate test targets. No final closure, publication, DOCX, screencast or push is authorized.
+
+## M7.2-A1 Targeted Review Corrections — 2026-11-26
+
+**M7.2-A1 — IMPLEMENTED / TARGETED TESTED / OWNER REVIEW REQUIRED. M7.1 remains ACCEPTED; M7.2/M7 remain NOT ACCEPTED; M7.3 remains NOT STARTED.** Four local technical-review corrections were made without schema, dependency, infrastructure, M1–M6 runtime, sync business-semantics or working-environment change. Alembic remains `0004`.
+
+R01 changes Admin URL-encoded form parsing from unbounded `request.body()` to chunked `request.stream()` accumulation with a hard 4096-byte pre-append check. It returns 413 even if Content-Length is absent and no rejected form reaches a sync service. R02 moves gate release into the underlying synchronization task's `finally`; cancellation of one or repeatedly cancelled HTTP waiter cannot unlock while the operation runs. A done callback consumes a later task exception, while normal success/failure still reaches the requester. R03 validates enabled `ADMIN_PASSWORD` as printable ASCII (`U+0020`–`U+007E`) plus existing minimum 12 characters, matching installed FastAPI HTTPBasic ASCII decode. R04 checks original question Unicode categories before normalization and returns `UNSAFE_MARKER` for all `C*` categories, covering C0/DEL/C1 controls and invisible format characters without harming ordinary Russian/multilingual text.
+
+Targeted regression: `.venv/bin/pytest -q tests/unit/test_admin.py tests/unit/test_config.py tests/unit/test_faq_outcomes.py tests/unit/test_app.py` → **61 PASS**. It includes multi-chunk/no-Content-Length 413 and zero sync call, one/repeated cancellation, post-cancellation operation error/release, ASCII Basic Auth/password validation and Unicode sanitizer coverage. `compileall`, Alembic heads and `git diff --check` PASS. Ruff/formatter is NOT RUN because Ruff remains absent from `.venv`. PostgreSQL integration is NOT RUN: persistence/schema behavior was unchanged. No working DB, Sheets, Qdrant, Telegram, Calendar, actual `.env` or containers was changed/restarted.
+
+## M7.2 Administration & FAQ Completion — 2026-11-26
+
+**M7.2 — IMPLEMENTED / TARGETED TESTED / OWNER REVIEW REQUIRED. M7.1 — ACCEPTED by owner. M7 remains NOT ACCEPTED; M7.3 is NOT STARTED.** The accepted implementation baseline remains HEAD `a42a971a81937f630914f5ca85a7c67315a4bc94` plus the uncommitted snapshot 094 changes; no M7.1 commit was invented or overwritten. Alembic remains `0004`, with no dependency, migration, table, MCP, checkpoint-state, Telegram callback or Calendar contract change.
+
+The existing FastAPI app conditionally registers a server-rendered `/admin` contour with Basic Auth, constant-time credential verification, action-bound 15-minute signed CSRF tokens, bounded form parsing, safe HTML/security headers and loopback-only Compose publishing by default. Three POST-only operations reuse the existing FAQ/Menu/Settings services. One cancellation-safe process-local gate rejects overlap with HTTP 409; it does not coordinate CLI processes. FAQ Admin sync keeps the empty-source guard and always closes its private Qdrant store. All Sheets adapters use read-only scope, off-event-loop calls and `(5s connect, 15s read)` transport timeout.
+
+FAQ processing now emits metadata-only `answered`, `clarification`, `fallback`, `unavailable` or `error` outcomes. Actual FAQ fallback paths persist exactly one conservatively sanitized `pending` record in the existing `unanswered_questions` table; persistence failure preserves the established fallback. The protected read-only view returns at most 100 newest records and escapes stored values. Deterministic PII patterns replace the entire text with a marker, but arbitrary free-text names/addresses remain a documented residual risk rather than a complete anonymization claim.
+
+Targeted unit command: **169 PASS** (Admin/security, FAQ outcomes/assistant/source/sync/Telegram/graph, app/health/config/logging and M7 synchronization). Isolated PostgreSQL command: **2 PASS** for M7.1 synchronization plus M7.2 repository/protected escaped view on a disposable database migrated to `0004`; the database was deleted. `compileall`, Alembic heads, Compose config and `git diff --check` PASS. Ruff/formatter is NOT RUN because it is absent from `.venv`; full M1–M6 regression, Google Sheets/Qdrant LIVE and owner LIVE-A–E are intentionally NOT RUN and remain M7.3.
+
+## Historical M7.1-A1 Targeted Review Corrections — 2026-11-26
+
+**M7.1-A1 — IMPLEMENTED / TARGETED TESTED / OWNER REVIEW REQUIRED. M7.1/M7 are not ACCEPTED; M7.2/M7.3 are NOT STARTED.** Owner source review confirmed the M7.1 architecture and requested only R01–R07 corrections. No schema/dependency/placement/MCP/LangGraph/Telegram/Calendar/FAQ semantic change was made; Alembic remains `0004`.
+
+R01 adds the installed gspread 6.2 supported custom HTTP client with finite `(connect=5s, read=15s)` timeout, read-only scope and safe source error boundary. R02 rejects duplicate CSV headers, short/long rows, missing cells and `None` values before parsers/DB mutation. R03 rejects Menu price and Settings fee above PostgreSQL `INTEGER` maximum `2147483647`. R04 changes `RestaurantSetting.updated_at` only when value changes. R05 flushes actual SQL mutations before the existing failure seam; integration proves rollback of multiple Menu/Settings changes. R06 adds bounded Settings `FOR SHARE` lock contention evidence and unrelated-setting preservation. R07 documents that Menu is a full authoritative snapshot: a valid nonempty partial upload deactivates omitted rows, without physical deletion or UUID/history loss.
+
+Targeted results: `tests/unit/test_m7_synchronization.py` **39 PASS**; isolated disposable PostgreSQL schema `0004` `tests/integration/test_m7_synchronization_postgres.py` **1 PASS**; compileall, Alembic heads and `git diff --check` PASS. Full M1–M6 regression and LIVE were not run by scope. Ruff/formatter remains NOT RUN: absent in `.venv`; `uv run` cache is read-only. Working runtime DB, backend, containers, Sheets, credentials, Telegram and Calendar were not changed; disposable test DB was removed.
+
+## Historical M7.1 Menu & Settings Synchronization — 2026-11-26
+
+**M7.1 — IMPLEMENTED / TARGETED TESTED / OWNER REVIEW REQUIRED. M7.2 и M7.3 — NOT STARTED.** Baseline clean HEAD `a42a971a81937f630914f5ca85a7c67315a4bc94`, M1–M6 accepted, Alembic head `0004`. ADR-049 фиксирует OWNER APPROVED D79–D95 и отдельный implementation status.
+
+Добавлены read-only Google Sheets/CSV row sources, строгие Menu/Settings parsers, атомарные PostgreSQL sync services, независимые CLI и импортируемые DEV fixtures. Menu сохраняет existing UUID, создаёт новые UUIDv4, обновляет только diffs и деактивирует отсутствующие authoritative source IDs без удаления. Settings повторно использует order runtime validators и атомарно меняет только шесть approved keys. Sheets I/O завершается до DB transaction; advisory serialization и ordered row locks согласованы с placement Menu→Settings `FOR SHARE` order. Orders, snapshots, Calendar jobs, D76/D77, FAQ semantics, schema/MCP/LangGraph/Telegram contracts не изменены.
+
+Фактическая targeted verification: `tests/unit/test_m7_synchronization.py` — **25 PASS**; isolated PostgreSQL `tests/integration/test_m7_synchronization_postgres.py` на временной schema `0004` — **1 PASS**, включая identity/deactivation/restoration/idempotence, rollback fault injection, unrelated setting preservation, immutable order snapshot, pending Calendar job и blocking consistency с placement-style `FOR SHARE`; compileall и diff checks — PASS. Full 624+20 regression и LIVE не запускались по scope. Ruff недоступен в locked environment (`ruff` не установлен в `.venv`, `uv run` blocked read-only cache); manual changed-file line-length check выполнен, final format check ограничен этим environment constraint. Owner review/fixture import и M7.3 acceptance остаются обязательными.
+
 ## M6 Final Owner Acceptance — 2026-11-26
 
 **M1–M6: ACCEPTED / OWNER VERIFIED / DOCUMENTATION FINALIZED / ACCEPTANCE COMMITTED. M7: NOT STARTED.** D78 / ADR-048 records the owner decision. Final schema revision: `0004`.
@@ -717,3 +849,39 @@ Documentation-only review: application code, tests, dependencies и DB schema н
 - PostgreSQL/Qdrant integration: **13 SKIP / NOT RUN**, включая migration и DB-backed seed proof, потому что guarded `TEST_*` URLs не настроены; working DB намеренно не использовалась.
 - `docker compose config -q` PASS вне snap sandbox; `git diff --check` PASS. Owner A5-L01–A5-L12: NOT RUN.
 - Следующий шаг: isolated PostgreSQL verification, подготовка 13 JPEG + 2 PNG, затем отдельная A5.3 Owner LIVE Acceptance. Closure/M6/M7 не начаты.
+# M7.3-A3 semantic routing and delivery intent corrections
+
+**Статус:** **IMPLEMENTED / TARGETED AUTOMATED TESTS PASS / OWNER REAL LLM EVALUATION REQUIRED**, 2026-11-30.
+
+- F05 root cause confirmed: A2 allowed `UnsupportedOutcome(reason=restaurant_information_request)` straight to FAQ and used a second semantic verifier whose unavailable result did not deny FAQ. Replaced with one primary structured `information_domain`; only `restaurant_information` admits FAQ.
+- F06 root cause confirmed: the delivery schema/prompt did not distinguish a weekly schedule from availability and had insufficiently explicit required topic guidance. The bounded contract now has `nearest_slot` and `slot_availability` with strict day/time validation; malformed payload remains fail-closed after one D103 repair attempt.
+- F07: direct regular-schedule and dated availability answers use current Settings and the existing delivery calculator; a requested slot no longer maps to the list-slots response.
+- D107: off-domain → restaurant-scope guidance; FAQ no-answer → employee recommendation; FAQ processing failure → technical fallback. Privacy guard is unchanged.
+- Verification: `.venv/bin/pytest -q tests/unit/test_m7_3_a2_intent_corrections.py tests/unit/test_delivery_slots.py tests/unit/test_faq_outcomes.py tests/unit/test_faq_answer.py tests/unit/test_order_dialog.py tests/unit/test_final_live_regression_routing.py` — **188 PASS**; compileall and `git diff --check` — **PASS**. Ruff — **NOT RUN** (`.venv/bin/ruff` absent). Real evaluation attempted but sandbox-restricted provider call gave no completed output; owner command: `.venv/bin/python -m scripts.evaluate_m7_3_a3`.
+- No migration, database data, MCP contract, Qdrant, Sheets, Calendar or `.env` changed. F04/QA-03 remain open.
+# M7.3-A3.1 semantic classification and evaluation corrections
+
+**Статус:** **IMPLEMENTED / TARGETED AUTOMATED TESTS PASS / OWNER REAL LLM EVALUATION REQUIRED**, 2026-11-30.
+
+- Owner A3 evaluation recorded 36 PASS / 4 FAIL on `gpt-4.1-mini`: outside-5/7/10 were incorrectly FAQ; delivery-7 (slots tomorrow) was unknown.
+- Root causes: primary prompt described restaurant information too broadly as food/restaurant-related; `available_slots` contract rejected `delivery_date` and handler ignored it. Prompt now distinguishes service at this restaurant from cooking/business advice; context contains a restaurant-local fixed clock; dated slot-list requests are validated and calculator-filtered.
+- Evaluator now calls production `OrderDialog.classify`, records actual domain/route/action/parameters and provider calls including retry, and fails technical errors rather than treating their `unknown` route as a success.
+- Verification: targeted tests and compileall PASS. Real LLM evaluation remains required in an environment with provider access: `.venv/bin/python -m scripts.evaluate_m7_3_a3`.
+# M7.3-A3.2 comparative LLM evaluation
+
+Owner A3.1 evaluation: 35 PASS / 8 FAIL / 43 calls. Confirmed evaluator defects: deterministic actions had no semantic call but were incorrectly domain-checked; local delivery time accepted an unnecessary offset; recovery was estimated rather than observed. A3.2 normalizes a delivery wall-clock `time` by removing transport offset without shifting its clock value and adds `--compare-models`. The comparison uses 40 fixed scenarios/model and writes JSON outside Git to `/tmp/m7_3_a3_evaluation_report.json`. Production model remains unchanged. Targeted tests: 141 PASS; real comparison NOT RUN because Codex provider access is restricted. Owner command: `.venv/bin/python -m scripts.evaluate_m7_3_a3 --compare-models gpt-4.1-mini gpt-4.1 gpt-5-mini` (maximum 120 primary calls plus at most 120 recovery calls).
+# M7.3-A3.3 final LLM model selection
+
+**Статус:** **IMPLEMENTED / TARGETED AUTOMATED TESTS PASS / OWNER FINAL REAL LLM EVALUATION REQUIRED**.
+
+- Owner comparison: gpt-4.1-mini 33/41; gpt-4.1 38/41; gpt-5-mini 38/41. The three gpt-4.1/gpt-5-mini failures were all A07 evaluator expectation, not a routing defect: ingredient question routes `restaurant_information → order → dish_info` per existing Menu architecture. Analytical corrected route score is 41/41, not a repeated paid evaluation.
+- D110 selects the single project-wide generative model `gpt-4.1`; default and `.env.example` changed accordingly. Existing working `.env` was already `gpt-4.1`; embeddings are unchanged.
+- Final ordinary evaluator writes a separate `/tmp/m7_3_a3_final_evaluation_report.json`; historical comparison output remains `/tmp/m7_3_a3_evaluation_report.json`. Owner command: `.venv/bin/python -m scripts.evaluate_m7_3_a3`. Current ordinary matrix has 44 results (including one isolated response check), 38 LLM-routed scenarios and at most 76 structured provider attempts.
+- Verification: focused 175 PASS; compileall and diff check PASS. No final real evaluation run from Codex restricted provider environment. F04 remains LIVE NOT RETESTED.
+# M7.3-A4 checkout resume recovery correction
+
+**Статус:** **IMPLEMENTED / TARGETED AUTOMATED TESTS PASS / OWNER LIVE RETEST REQUIRED**.
+
+- Root cause P10-B confirmed in `OrderDialog._resume_checkout`: its complete-contact resume branch called `_prepare_quote` directly. `return_summary` and confirmation already call `_prepare_quote_or_recover_unavailable`; thus resume bypassed `inspect_cart` after `MenuMcpToolError` and the outer handler returned generic technical fallback.
+- Corrected one call site to reuse the existing recovery boundary. Confirmed unavailable cart preserves cart/contacts/time, invalidates quote/confirmation authority and enters `editing_cart` with the established named warning. MCP errors without inspection confirmation remain technical failures.
+- Regression adds the real resume method path with unavailable and another available item. Focused suite: 157 PASS, 20 pre-existing Telegram test warnings. Compileall/diff check PASS. No LLM evaluation run.

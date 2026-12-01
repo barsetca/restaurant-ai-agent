@@ -1,5 +1,103 @@
 # Project Handoff — контекст для нового чата
 
+## 115 final owner acceptance handoff
+
+Status: **M1–M7 ACCEPTED / TECHNICAL MVP ACCEPTED / DEVELOPMENT COMPLETE**. On 2026-12-01 the owner approved D121/ADR-056: M7.3, M7 and technical MVP are ACCEPTED. M1–M6 and M7.1/M7.2 remain ACCEPTED. There are no known functional blockers.
+
+Evidence: P14.2 unit **735 PASS, 0 failed/skipped, 20 PTBUserWarning, 6.84s** and P14.4 isolated integration **22 PASS, 0 failed/skipped/warnings, 23.49s** — two separate runs, aggregate **757 PASS**. F01–F07, P12 LIVE-E, UX10 `7/7`, UX05 `7/7`, synchronization `9/9` and UX04 are owner PASS. P13 cleanup and final DEV verification are owner PASS. Final baseline: schema `0004`; menu `15/14 available/1 unavailable`; Orders/Items/Calendar/Unanswered `6/9/6/0`; 15 original photos; 9 active Qdrant FAQ; Sheets FAQ/Menu/Settings `10/15/6`; six PostgreSQL settings; delivery `350/60/30/7/Europe/Madrid`; `gpt-4.1`; Admin enabled; backend `127.0.0.1:8000`; health endpoints `200`.
+
+Do not reopen deferred UX: UX03/D119 is deferred under D120, not implemented/accepted. Preserve UX01, UX08, FEATURE-01/02, QA-35, PTB warnings, checkpoint retention/pruning, free-text PII residual risk, single-instance and absent asynchronous Calendar status notifications as owner-confirmed backlog/limitations. Do not claim checkpoint history is cleaned, do not change working data or source code. Next stage is separately authorized project demonstration, publication and educational submission. Report 114 remains the primary technical evidence; this owner decision is recorded in `history/115_FINAL_OWNER_ACCEPTANCE_REPORT.md` and matching ZIP.
+
+## M7.3-P14.4 handoff
+
+Status: **FINAL AUTOMATED REGRESSION PASS / ALL OWNER LIVE CHECKS PASS / P13 CLEANUP AND FINAL MVP ACCEPTANCE REQUIRED** (2026-12-01). Owner P14.2: **735 unit PASS, 0 failed/skipped, 20 known PTBUserWarning, 6.84s, exit 0**. Owner LIVE: P14.3-A UX10 **7/7 PASS**; P14.3-B UX05 **7/7 PASS**, UX04 works; P14.3-C sync **9/9 PASS**, including invalid-price rejection, PostgreSQL preservation and Google Sheets restoration. D120 remains active; UX03 is deferred.
+
+P14.4 collected 22 integration tests and passed all of them in isolated resources: migration group **2 PASS/4.37s**, remaining group **20 PASS/19.12s**, total **22 PASS, 0 failed/skipped/warnings, 23.49s, exit 0**. Three new disposable `restaurant_test_m7_3_p14_4_20261201_*` PostgreSQL databases and `faq_test_*` Qdrant collections were removed; cleanup verifies database count `0` and collection scan `none`. Corrected baseline pre/post matches: `0004`; menu `16/14`; lemonade `450/true`; espresso `300/true`; Orders/Items/Calendar/Unanswered `8/12/8/11`; delivery `350/60/30/7/Europe/Madrid`; 15 image files and 16/15 menu image links. Initial pre-check stop is recorded: stale expected unanswered count 10 and an invalid `dish_photos` table assumption; owner confirmed 11 and the `static/dishes`/`menu_items.image_path` architecture. Compile, Ruff, diff, lock and Compose checks PASS. No working data/services/backend was changed. M7/MVP are still not ACCEPTED; next authorized action is P13 cleanup followed by final owner acceptance. Evidence: `history/113_M7_3_P14_4_final_integration_regression_report.md` and matching ZIP.
+
+## M7.3-A5.3 handoff
+
+D120 is active. The incomplete UX03 implementation has been removed and the verified snapshot-108 validation behavior restored. UX03/D119/QA-109-01–04 are deferred/not resolved; A5.2 is partial/deferred. Only UX05 safe CSRF HTML and UX10 Menu-directed stale copy remain as functional differences from snapshot 108. P13 preparation is unchanged. Targeted verification: 221 PASS / 20 PTB warnings; all requested static checks PASS. Owner final regression/LIVE remain required; M7/MVP are not accepted.
+
+## M7.3-A5.1 handoff
+
+Structured D119 diagnostics replace regex parsing in Admin failure rendering. `ValidationDiagnostic` contains only safe fields; generic fallback remains for unknown/technical errors. Targeted `test_admin.py` + `test_m7_synchronization.py`: 69 PASS. Owner must LIVE verify the three reversible FAQ/Menu/Settings source cases; no cleanup/data change occurred. Report/snapshot 110.
+
+## M7.3-A5 handoff
+
+Status: **IMPLEMENTED / TARGETED VERIFICATION PASS / OWNER FINAL UX ACCEPTANCE AND REGRESSION REQUIRED**. D117–D119 are implemented. Targeted tests: 224 PASS / 20 existing PTB warnings / 3.90s; compile, Ruff, diff, lock and Compose PASS. No production data was changed. P13 remains owner-authorized only: read-only identification found synthetic orders `311baf6a-e48f-465e-8c77-7d2aaed50636` and `31b9d7cc-f2b4-4b03-b0cc-e5a02af3a77d`; do not delete anything without explicit owner approval. Runbook/report/snapshot are report 109 artifacts.
+
+## M7.3-P11.1-C handoff
+
+Status: **M7.3 — FINAL AUTOMATED REGRESSION PASS / OWNER LIVE-E AND FINAL CLEANUP REQUIRED** (2026-12-01). Owner full-unit evidence after report 107: **734 PASS, 0 failed/skipped, 20 warnings, 6.89s, exit 0**. UX04 is OWNER LIVE ACCEPTED for MVP and post-sync count control is PASS. Full isolated integration evidence: **22 collected/passed, 0 failed/skipped/warnings, 25.94s, exit 0** (`test_migrations.py`: 2 PASS/4.96s; remaining suite: 20 PASS/20.98s).
+
+Three disposable `restaurant_test_m7_3_p11_1_c_20261201_*` PostgreSQL databases were used only for migration/business/checkpoint targets and were removed; cleanup count is zero. Dynamic `faq_test_*` Qdrant collections were removed by tests; post-cleanup scan is `none`. Pre/post DEV aggregate baseline matches, media count remains 15, model is `gpt-4.1`, Admin is enabled and existing backend/postgres/qdrant stayed running. No real external API/service was called; remote state was not independently queried. M7/MVP are not accepted. Owner must execute LIVE-E and final controlled cleanup; do not run P12/P13 automatically. Report/snapshot: `history/108_M7_3_P11_1_C_final_integration_regression_report.md` and matching ZIP.
+
+## M7.3-P11.1-D handoff
+
+Status: **IMPLEMENTED / TARGETED TESTS PASS / OWNER FULL UNIT REGRESSION REQUIRED** (2026-12-01). D114 was extended only to three stale unit contracts: the A1 correction test now explicitly supplies `restaurant_information` for its in-scope unsupported outcome and proves legacy/default `uncertain` remains unknown; order-context transport fixtures for `view_cart` and `search_menu` explicitly supply/assert `restaurant_action`. No production code, Admin UI/UX04, semantic routing, schema, dependency, data or service changed.
+
+Targeted command: **60 passed, 0 failed, 0 skipped, 0 warnings, 2.49s, exit 0**. Ruff lint and diff check PASS. Do not rerun integration in this scope. Preserve the owner-local evidence: catalog-media async **2 PASS**; prior full unit **731 passed, 3 failed, 20 warnings, 6.90s, exit 1**. Those three historical failures are now addressed, but owner must run the complete suite anew; do not claim it PASS or close M7. Report/snapshot: `history/107_M7_3_P11_1_D_regression_contract_alignment_report.md` and matching ZIP.
+
+## M7.3-P11.1 handoff
+
+Status: **IMPLEMENTED / TARGETED PASS / FULL REGRESSION INCOMPLETE** (2026-12-01). D114 updates only two stale expectations in `tests/unit/test_agent_persistence.py`; the required reproducer is 30 PASS. D115 resolves the three Ruff findings; lint is PASS. D116 adds CSP-nonce protected progressive enhancement to the existing Admin forms, with accessible submit progress, duplicate-submit prevention, BFCache recovery and safe UTC/duration success metadata. No endpoint, auth, CSRF, gate, schema or external integration changed.
+
+`tests/unit` now collects 734. The controlled 180-second full run is incomplete (exit 124): it stalls at `test_catalog_media_async.py::test_resolver_runs_worker_off_loop_and_keeps_loop_available`; its standalone 30-second run also times out. This is unrelated to D114–D116 and was not edited. Integration is NOT RUN by the stop rule; no temporary PostgreSQL/Qdrant resources exist. Static PASS: compileall, Alembic 0004, diff, lock, Compose and Ruff lint. Format check remains 24-file deferred debt. Report/snapshot: `history/106_M7_3_P11_1_final_regression_alignment_admin_sync_feedback_report.md` and matching ZIP.
+
+## M7.3-A2 handoff — 2026-11-30
+
+Status: **IMPLEMENTED / TARGETED AUTOMATED TESTS PASS / OWNER LIVE RETEST REQUIRED**. Do not mark M7.3, M7 or MVP accepted. Preserve the existing dirty M7 worktree; no working DEV service, data, `.env`, migration, seed or sync was changed by A2. Alembic remains `0004`.
+
+A2 corrects the owner retest gaps: a bounded domain verifier routes clear restaurant information to FAQ but blocks external questions; malformed `delivery_info` receives one schema repair retry then fails closed; unavailable recovery works from return-to-summary and D76 reconciliation and presents inline plus persistent Menu/Cart UI. Evidence is `history/099_M7_3_A2_final_live_retest_corrections_report.md`; execute `docs/M7_3_A2_OWNER_LIVE_RETEST.md`. Next: Code Review snapshot → A2 owner LIVE retest → final automated regression → LIVE-E → controlled cleanup → final owner acceptance.
+
+## M7.3-A1 handoff — 2026-11-30
+
+Status: **IMPLEMENTED / TARGETED AUTOMATED TESTS PASS / OWNER LIVE RETEST REQUIRED**. Do not mark M7.3, M7 or MVP accepted. Baseline is HEAD `a42a971a81937f630914f5ca85a7c67315a4bc94` plus the preserved uncommitted M7.1–M7.3 working tree and M7.3-A1 corrections. Alembic remains `0004`.
+
+Owner LIVE-A–D found four defects: informational restaurant prompts could become `unknown`; current delivery conditions could be contradicted by FAQ; unavailable items failed at quote refresh before placement recovery; reconfirmation warnings were not prominent in Telegram. A1 implements D96–D101 with typed `delivery_info`, current PostgreSQL/slot-calculator authority, narrow FAQ semantic fallback, `inspect_cart` recovery, warning-first rendered summaries, and the new-tab Sheets link. Deferred Admin UX remains documentation-only.
+
+Targeted evidence is in `history/098_M7_3_A1_final_live_acceptance_corrections_report.md`; executable owner steps are in `docs/M7_3_A1_OWNER_LIVE_RETEST.md`. Full regression and Owner LIVE retest were not run. The working DEV PostgreSQL/Qdrant/Sheets/Telegram/Calendar/backend and `.env` were not changed or restarted. Next sequence is strictly: Code Review snapshot → Owner LIVE Retest A–E → Final Automated Regression → LIVE-E → Cleanup → Final Owner Acceptance.
+
+## M7.3 handoff — 2026-11-27
+
+Current baseline is accepted M1–M6 / M7.1 / M7.2 plus uncommitted M7 implementation changes; do not invent an accepted commit. M7.3 automated gate is PASS: 708 unit + 22 integration, zero failures/skips. Integration was isolated in three disposable `*test*` databases and temporary `faq_test_*` Qdrant collection; all disposable resources were removed. Source schema head is `0004`; compileall, diff check and Compose config pass. Ruff is unavailable.
+
+Important prerequisite: `compose.yaml` defaults backend host publication to loopback, but the already running backend actually publishes `0.0.0.0:8000`; do not use Admin LIVE until the owner performs the runbook's controlled backend-only recreate with `APP_BIND_HOST=127.0.0.1`. Do not touch working PostgreSQL/Qdrant volumes, `.env`, Sheets, Telegram or Calendar.
+
+Use `docs/M7_3_OWNER_LIVE_RUNBOOK.md` for owner-only LIVE-A–E. The evidence matrix is at end of `docs/M7_DESIGN_HANDOFF.md`. M7/MVP remain pending LIVE and must not be marked ACCEPTED.
+
+## M7.2-A1 current handoff — 2026-11-26
+
+M7.2-A1 is **IMPLEMENTED / TARGETED TESTED / OWNER REVIEW REQUIRED**. M7.1 remains owner-accepted; M7.2/M7 remain unaccepted and M7.3 is **NOT STARTED**. The M7.1/M7.2 uncommitted tree must be preserved. Schema remains `0004`; no dependency, migration or infrastructure was added.
+
+R01 enforces the 4096-byte Admin form limit during `request.stream()` reading, including chunked requests without Content-Length. R02 makes the underlying task own `AdminSyncGate` release, so repeated cancellation cannot expose concurrent mutation; background task exceptions are consumed and later sync is available after completion. R03 accepts only 12+-character printable-ASCII Admin passwords, exactly compatible with installed FastAPI HTTP Basic decoder. R04 rejects original Unicode `C*` control/format/private/unassigned characters before sanitizer normalization; regular Russian and multilingual questions remain storable. Existing deterministic PII detection remains intentionally incomplete and does not claim full anonymization.
+
+Evidence: targeted Admin/config/outcome/app unit **61 PASS**; compileall, Alembic heads and diff check PASS. PostgreSQL integration NOT RUN because persistence/schema did not change. Ruff unavailable. No working services, data, actual credentials or `.env` changed; no container restart/recreate. Next action is owner review of report/snapshot 096; do not begin M7.3 without separate authorization.
+
+## M7.2 current handoff — 2026-11-26
+
+M7.1 is **ACCEPTED by owner** from snapshot 094. M7.2 is **IMPLEMENTED / TARGETED TESTED / OWNER REVIEW REQUIRED**; M7 as a whole is not accepted and M7.3 is **NOT STARTED**. Baseline HEAD remains `a42a971a81937f630914f5ca85a7c67315a4bc94`; preserve the uncommitted M7.1/A1 work. Schema head is still `0004` and no dependency or infrastructure was added.
+
+`app/admin` conditionally exposes authenticated server-rendered routes for the panel, three CSRF-protected manual sync operations and a bounded read-only unanswered view. Compose binds backend to `127.0.0.1` by default. FAQ, Menu and Settings reuse accepted services in-process; FAQ keeps `allow_empty_source=False` and closes the per-request Qdrant store. One process-local cancellation-safe gate returns HTTP 409 for overlap, but does not coordinate CLI invocations; never run CLI and Admin sync concurrently.
+
+FAQ outcomes are observed without changing `FaqAssistant.answer(question) -> str`, user text, graph state or callback contracts. Only real FAQ fallback/unavailable/error paths persist one safe `pending` row; non-FAQ fallback, success, clarification and replay do not. Logs contain fixed metadata plus random correlation ID and persistence result, never question/answer/context or Telegram identity. Common contact/token patterns replace the complete stored value, while arbitrary free-text PII remains a residual limitation. Admin view shows at most 100 newest escaped records.
+
+Evidence: targeted unit **169 PASS**; isolated PostgreSQL M7 sync + Admin persistence/view **2 PASS** on a disposable `0004` database; compileall, Alembic heads, Compose config and diff check PASS. Ruff is unavailable. Full regression and all Google/Telegram/Calendar owner LIVE blocks are NOT RUN by scope. Next action is owner review of report/snapshot 095; do not begin M7.3 without separate authorization.
+
+## Historical M7.1-A1 handoff — 2026-11-26
+
+M7.1-A1 is **IMPLEMENTED / TARGETED TESTED / OWNER REVIEW REQUIRED**. It retains M7.1/M7 unaccepted and M7.2/M7.3 NOT STARTED. Review corrections add bounded gspread `(5s connect, 15s read)` transport timeout, strict malformed CSV/`None` rejection, PostgreSQL INTEGER upper-bound validation, changed-only timezone-aware Settings `updated_at`, post-flush rollback proof, Settings locking proof, and explicit full-snapshot ownership documentation.
+
+Evidence: 39 M7 sync unit PASS; one isolated PostgreSQL integration PASS after migration to `0004`, covering actual-SQL rollback of multiple fields, Menu/Settings placement-style `FOR SHARE` blocking, timestamps and unrelated setting preservation. Full regression/LIVE is still M7.3. Ruff/formatter not run because unavailable in the locked environment. Working `restaurant`, backend, Sheets and credentials remain untouched; disposable test DB was deleted. Next allowed work is owner review, then separately authorized M7.2 only.
+
+## Historical M7.1 handoff — 2026-11-26
+
+M1–M6 remain ACCEPTED. D79–D95 / ADR-049 are OWNER APPROVED. M7.1 is **IMPLEMENTED / TARGETED TESTED / OWNER REVIEW REQUIRED**; M7.2 and M7.3 are NOT STARTED. Schema remains `0004`; no dependency, table, migration, MCP, LangGraph, Telegram, FAQ-semantic or Calendar change was made.
+
+`app/synchronization` implements strict Menu/Settings snapshot validation, read-only Google Sheets or CSV sources, atomic UUID-preserving Menu diff/deactivation and six-key Settings synchronization using existing runtime validators. CLI: `python -m scripts.sync_menu` and `python -m scripts.sync_settings`, with `--fixture fixtures/menu.csv` / `fixtures/settings.csv`. Never run against a working restaurant DB or live Sheet without owner target confirmation. Menu ownership is all current `menu_items.source_row_id`, including transitioned `dev-menu-*`; omission deactivates, never deletes.
+
+Evidence: 25 targeted unit PASS; 1 isolated PostgreSQL integration PASS on temporary database migrated to `0004`, including rollback, identity lifecycle, historical snapshot/Calendar preservation and placement-style lock blocking. Working `restaurant`, backend, Qdrant, Sheets and credentials were untouched. Full regression/LIVE belongs to M7.3. Next permitted step after owner review is separately authorized M7.2 only; do not start it automatically.
+
 ## M6 accepted handoff — 2026-11-26
 
 M1–M6 are **ACCEPTED / OWNER VERIFIED** under D78 / ADR-048; M7 is **NOT STARTED**. Final schema is Alembic `0004`. Owner reports post-fix 624 unit PASS + 20 isolated PostgreSQL/Qdrant integration PASS (644 total, no failed/skipped, 17 accepted existing PTB warnings) and LIVE 45/45 PASS. Compose, migration, backend rebuild/recreate and Calendar runtime were owner verified; Codex did not run those environment checks.
@@ -505,3 +603,28 @@ Google Sheets изменял только пользователь. Codex исп
 Full unit **434 PASS**. PostgreSQL suites и DB-backed D13 seed proof не запускались без guarded test URLs; working DB не использовать как замену. Persistent MCP rerun PASS после sandbox-only timeout. Реальные 15 assets отсутствуют; A5-L01–A5-L12 NOT RUN. Подробности и asset briefs: `history/074_M5_2_A5_1_A5_2_media_integration_report.md`.
 
 Следующий исполнитель сначала проверяет status/HEAD и snapshot 074, затем запускает PostgreSQL suites только с isolated `TEST_*` URLs и готовит 13 JPEG/2 PNG. Только отдельным owner task переходить к A5.3 LIVE; не называть A5 ACCEPTED и не начинать Closure/M6/M7.
+# M7.3-A3 handoff
+
+Status: **IMPLEMENTED / TARGETED AUTOMATED TESTS PASS / OWNER REAL LLM EVALUATION REQUIRED** (2026-11-30). A3 replaces A2's secondary domain verifier with a single strict structured `information_domain` in the primary extractor. FAQ is permitted only after `restaurant_information`; `unsupported`, `uncertain`, errors and off-domain text cannot retrieve or persist FAQ. This is the confirmed F05 fix. Delivery contract additionally separates list slots, nearest slot and direct availability; Settings/calculator remain authoritative. Focused regression: 188 PASS. Run `.venv/bin/python -m scripts.evaluate_m7_3_a3` with normal outbound OpenAI access before any Telegram retest; the Codex sandbox evaluation did not complete. Do not claim real-evaluation or LIVE acceptance. F04/QA-03 remain unverified.
+# M7.3-A3.1 handoff
+
+Owner A3 real evaluation was 36/40 PASS; failures were three out-of-domain food/business questions and dated delivery slots. A3.1 strengthens the semantic definition in the single primary classifier (no second classifier), adds restaurant-local time to its safe context, and allows `available_slots.delivery_date`; handler filters existing calculator results. The evaluator now uses `OrderDialog.classify`, not a duplicated route mapping, reports actual structured fields and counts provider calls. Targeted tests pass; rerun `.venv/bin/python -m scripts.evaluate_m7_3_a3` before LIVE retest. F04 remains not retested.
+# M7.3-A3.2 handoff
+
+D110 adds comparative evaluation only; no model was selected. Run the one command in `DEVELOPMENT_STATUS.md`; it evaluates 40 identical synthetic scenarios per requested model, reports unavailable/incompatible models distinctly and saves detailed JSON to `/tmp/m7_3_a3_evaluation_report.json`. Do not alter `.env` or production model from its results without owner decision.
+# M7.3-A3.3 handoff
+
+Production default is now one `gpt-4.1` setting for every generative component; `.env` was already correct. A07 now expects menu-backed `dish_info`, not FAQ. Before Owner LIVE Retest run `.venv/bin/python -m scripts.evaluate_m7_3_a3`; inspect `/tmp/m7_3_a3_final_evaluation_report.json` and require 100% pass, zero outside-domain false positives/provider errors. Do not select or compare another model without new owner direction.
+# M7.3-A4 handoff
+
+P10-B root cause and fix are local: resume quote refresh bypassed `_prepare_quote_or_recover_unavailable`; it now uses that existing helper. Test proves `MenuMcpToolError → inspect_cart confirmed unavailable → editing_cart` with named warning and no confirmation key. Owner subsequently verified the compact P10-B Telegram retest as PASS; D113/M7.3-A4 is LIVE verified.
+
+# M7.3-P11 final automated regression handoff
+
+Status: **FINAL AUTOMATED REGRESSION FAIL / OWNER LIVE-E AND FINAL CLEANUP BLOCKED** (2026-12-01). Owner has since verified M7.3-A4/D113 and reported P9.0–P9.2, P10-A, P10-B RETEST and F01–F07 as LIVE PASS. Treat those only as owner LIVE evidence; they do not repair or replace P11 automated evidence.
+
+The expected DEV state was confirmed read-only before the stop: schema `0004`, menu `16/14/2`, 15 images, lemonade `450/true`, espresso `300/true`, Orders/Items/Calendar jobs/Unanswered `7/10/7/10`, and delivery settings `350/60/30/7/Europe/Madrid` plus the restored weekly schedule. No test DB, Qdrant test collection, external integration, backend recreate or working-data mutation occurred.
+
+`.venv/bin/python -m pytest -q tests/unit` collected 730 but did not pass: first two confirmed failures are `tests/unit/test_agent_persistence.py::test_current_faq_error_never_returns_previous_response` and `::test_order_and_unknown_routes_remain_unchanged_with_checkpointer`. Reproducer: 28 passed, 2 failed. `app/agent/graph.py` now intentionally returns `TECHNICAL_FALLBACK_MESSAGE` for FAQ technical errors and a restaurant-capabilities message for unsupported input, while the unchanged historical test expects `FALLBACK_MESSAGE` in both cases. Do not change production code or tests without an owner decision on the asserted response contract; rerun complete P11 only after that decision.
+
+Integration is NOT RUN by the P11 stop rule; no isolated resources require cleanup. Static results: compileall/Alembic `0004`/diff/uv lock/Compose PASS; Ruff check FAIL (3 errors), format FAIL (30 files). Full evidence, commands, baseline and safe snapshot metadata are in report 105. M7 remains NOT ACCEPTED pending the owner decision, a clean rerun, P12 and P13.

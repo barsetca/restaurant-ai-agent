@@ -64,6 +64,7 @@ _EXPECTED_INPUT: dict[OrderStage, ExpectedInput] = {
 
 _GENERAL_ACTIONS: tuple[LlmAction, ...] = (
     "faq",
+    "delivery_info",
     "browse_menu",
     "search_menu",
     "dish_info",
@@ -81,6 +82,7 @@ _GENERAL_ACTIONS: tuple[LlmAction, ...] = (
 )
 _CONFIRMED_ACTIONS: tuple[LlmAction, ...] = (
     "faq",
+    "delivery_info",
     "browse_menu",
     "search_menu",
     "dish_info",

@@ -5,7 +5,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from app.agent.graph import ORDER_PLACEHOLDER_MESSAGE, build_agent_graph
 from app.agent.service import AgentService, build_agent_service
 from app.catalog_ui.models import CatalogUiState
-from app.rag.answer_service import FALLBACK_MESSAGE
+from app.rag.answer_service import FALLBACK_MESSAGE, TECHNICAL_FALLBACK_MESSAGE
 
 
 def _initial_state(
@@ -64,7 +64,10 @@ async def test_empty_message_reaches_unknown_fallback() -> None:
     result = await graph.ainvoke(_initial_state(""))
 
     assert result["intent"] == "unknown"
-    assert result["response"] == FALLBACK_MESSAGE
+    assert result["response"] == (
+        "Я виртуальный помощник ресторана. Могу ответить на вопросы о нашем ресторане, "
+        "меню, доставке и помочь оформить заказ."
+    )
     assert result["error_code"] == "unsupported_message"
     assistant.answer.assert_not_awaited()
 
@@ -84,7 +87,7 @@ async def test_faq_exception_returns_safe_fallback() -> None:
 
     result = await graph.ainvoke(_initial_state("Вопрос"))
 
-    assert result["response"] == FALLBACK_MESSAGE
+    assert result["response"] == TECHNICAL_FALLBACK_MESSAGE
     assert result["error_code"] == "faq_error"
     assert "synthetic" not in result["response"]
 
@@ -94,7 +97,7 @@ async def test_missing_faq_runtime_returns_safe_fallback() -> None:
 
     result = await graph.ainvoke(_initial_state("Когда вы открыты?"))
 
-    assert result["response"] == FALLBACK_MESSAGE
+    assert result["response"] == TECHNICAL_FALLBACK_MESSAGE
     assert result["error_code"] == "faq_unavailable"
 
 

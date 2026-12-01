@@ -2,7 +2,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.core.config import Settings
-from app.rag.answer_service import FaqAssistant, LangChainOpenAIAnswerer
+from app.rag.answer_service import (
+    FaqAssistant,
+    FaqOutcomeObserver,
+    LangChainOpenAIAnswerer,
+)
 from app.rag.embeddings import LangChainOpenAIEmbeddings
 from app.rag.retrieval import FaqRetrievalService
 from app.rag.sheets_source import GoogleSheetsFaqSource, JsonFaqSource
@@ -46,7 +50,9 @@ def _build_store(settings: Settings) -> QdrantFaqStore:
     )
 
 
-def build_faq_runtime(settings: Settings) -> FaqRuntime:
+def build_faq_runtime(
+    settings: Settings, observer: FaqOutcomeObserver | None = None
+) -> FaqRuntime:
     embeddings = _build_embeddings(settings)
     store = _build_store(settings)
     retrieval = FaqRetrievalService(
@@ -61,7 +67,7 @@ def build_faq_runtime(settings: Settings) -> FaqRuntime:
         timeout_seconds=settings.faq_request_timeout_seconds,
         max_context_characters=settings.faq_max_context_characters,
     )
-    return FaqRuntime(assistant=FaqAssistant(retrieval, answerer), store=store)
+    return FaqRuntime(assistant=FaqAssistant(retrieval, answerer, observer), store=store)
 
 
 def build_faq_sync_service(settings: Settings, fixture: Path | None = None) -> tuple[FaqSyncService, QdrantFaqStore]:

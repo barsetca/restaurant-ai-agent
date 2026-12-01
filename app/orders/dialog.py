@@ -7,7 +7,7 @@ from html import escape
 from secrets import token_urlsafe
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from difflib import SequenceMatcher
 from typing import Any, Protocol
 from uuid import UUID, uuid4
@@ -15,7 +15,14 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from app.menu.contracts import CartItemInput, CartQuote, DishDetail, MenuSearchResult
+from app.menu.contracts import (
+    CartInspection,
+    CartItemInput,
+    CartQuote,
+    DishDetail,
+    MenuSearchResult,
+)
+from app.mcp.client import MenuMcpToolError
 from app.orders.cart import (
     CartOperationError,
     add_items,
@@ -68,6 +75,10 @@ CHECKOUT_NOTICE = (
     "вы сможете проверить и изменить все введенные данные."
 )
 DELIVERY_TIME_PROMPT = "Выберите дату и время доставки:"
+RECONFIRMATION_WARNING = (
+    "<b>Данные изменились — подтвердите еще раз.</b> Стоимость заказа изменилась. "
+    "Проверьте обновлённый расчёт и подтвердите заказ ещё раз."
+)
 MAX_CONFIRMED_SNAPSHOTS = 5
 FUZZY_MATCH_THRESHOLD = 0.86
 FUZZY_SEPARATION_MARGIN = 0.08
@@ -241,12 +252,59 @@ class MenuGateway(Protocol):
 
     async def calculate_cart(self, items: list[CartItemInput]) -> CartQuote: ...
 
+    async def inspect_cart(self, items: list[CartItemInput]) -> CartInspection: ...
+
 
 MenuGatewayFactory = Callable[[], AbstractAsyncContextManager[MenuGateway]]
 
 
 def _money(value: int) -> str:
     return f"{value // 100},{value % 100:02d} EUR"
+
+
+_WEEKDAY_NAMES = (
+    "понедельник",
+    "вторник",
+    "среда",
+    "четверг",
+    "пятница",
+    "суббота",
+    "воскресенье",
+)
+_WEEKDAY_KEYS = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)
+_WEEKDAY_LOCATIVE = (
+    "понедельникам",
+    "вторникам",
+    "средам",
+    "четвергам",
+    "пятницам",
+    "субботам",
+    "воскресеньям",
+)
+
+
+def _format_schedule_intervals(intervals: tuple[tuple[time, time], ...]) -> str:
+    if not intervals:
+        return "доставка недоступна"
+    return ", ".join(f"{start:%H:%M}–{end:%H:%M}" for start, end in intervals)
+
+
+def _format_regular_schedule(intervals: tuple[tuple[time, time], ...]) -> str:
+    if not intervals:
+        return ""
+    return " и ".join(f"с {start:%H:%M} до {end:%H:%M}" for start, end in intervals)
+
+
+def _with_reconfirmation_warning(summary: str) -> str:
+    return f"{RECONFIRMATION_WARNING}\n\n{summary}"
 
 
 def _display_name(value: str) -> str:
@@ -320,6 +378,41 @@ def _looks_like_faq(message: str) -> bool:
     return explicit_question or (
         "?" in message and any(character.isalpha() for character in normalized)
     )
+
+
+def _format_delivery_datetime(value: datetime) -> str:
+    return f"{value:%d.%m.%Y} в {value:%H:%M}"
+
+
+def _unavailable_slot_response(
+    requested_at: datetime,
+    settings: DeliverySettings,
+    reason: str | None,
+) -> str:
+    if reason == "closed":
+        intervals = _format_schedule_intervals(
+            settings.schedule[requested_at.weekday()]
+        )
+        return (
+            f"Нет. В этот день доставка осуществляется {intervals}."
+            if intervals != "нет"
+            else "Нет. В этот день доставка не осуществляется."
+        )
+    if reason == "lead":
+        return f"Нет. Минимальное время до доставки: {settings.min_lead_minutes} мин."
+    if reason == "horizon":
+        return (
+            "Нет. Доставку можно запланировать в пределах "
+            f"{settings.booking_horizon_days} дн."
+        )
+    if reason == "step":
+        return (
+            "Нет. Время доставки должно соответствовать шагу "
+            f"{settings.slot_step_minutes} мин."
+        )
+    if reason == "past":
+        return "Нет. Указанное время уже прошло."
+    return "Нет. Указанное время доставки недоступно."
 
 
 def _format_menu(result: MenuSearchResult) -> str:
@@ -906,7 +999,9 @@ class OrderDialog:
                 context_source = context_source.model_copy(
                     update={"order_stage": "idle"}
                 )
-            context = self._context_builder.build(context_source)
+            context = self._context_builder.build(context_source).model_copy(
+                update={"current_local_datetime": self._now().astimezone(MADRID)}
+            )
             llm_called = (
                 self._intent_extractor is not None
                 and not contains_obvious_sensitive_data(message)
@@ -947,7 +1042,9 @@ class OrderDialog:
             # Suspension is an execution boundary, not an LLM-visible contact stage.
             # The projection exposes only the general allowlist and never contacts.
             context_source = context_source.model_copy(update={"order_stage": "idle"})
-        context = self._context_builder.build(context_source)
+        context = self._context_builder.build(context_source).model_copy(
+            update={"current_local_datetime": self._now().astimezone(MADRID)}
+        )
         llm_called = (
             self._intent_extractor is not None
             and not contains_obvious_sensitive_data(message)
@@ -1225,7 +1322,13 @@ class OrderDialog:
                     "response": "Подтвержденный заказ сохранен. Активного черновика для отмены нет.",
                     "error_code": None,
                 }
-            if action not in {"browse_menu", "search_menu", "dish_info", "view_cart"}:
+            if action not in {
+                "browse_menu",
+                "search_menu",
+                "dish_info",
+                "view_cart",
+                "delivery_info",
+            }:
                 return {
                     "response": "Подтвержденный заказ сохранен. Чтобы продолжить, выберите «Новый заказ».",
                     "error_code": "confirmed_order_immutable",
@@ -1252,6 +1355,8 @@ class OrderDialog:
                 "last_referenced_dish_id": None,
                 "last_referenced_dish_name": None,
             }
+        if action == "delivery_info":
+            return await self._delivery_info(proposal)
         if action == "clear":
             if _has_active_draft(state):
                 return self._request_destructive_confirmation(
@@ -1325,7 +1430,7 @@ class OrderDialog:
                 contacts.requested_at, self._now(), delivery
             ):
                 return self._replacement_time_changes(state, delivery)
-            return await self._prepare_quote(state, contacts)
+            return await self._prepare_quote_or_recover_unavailable(state, contacts)
         if action == "cancel_yes":
             pending_data = state.get("pending_destructive_action")
             pending = None
@@ -1438,10 +1543,7 @@ class OrderDialog:
                     state.get("pending_clarification")
                 )
             except ValidationError:
-                return {
-                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
-                    "error_code": "stale_callback",
-                }
+                return OrderDialog._stale_callback()
             expected_action = {
                 "clarify_view_cart": "view_cart",
                 "clarify_checkout": "checkout",
@@ -1452,10 +1554,7 @@ class OrderDialog:
                 or state.get("callback_confirmation_id") != pending.clarification_id
                 or expected_action not in allowed
             ):
-                return {
-                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
-                    "error_code": "stale_callback",
-                }
+                return OrderDialog._stale_callback()
             return None
         if action not in _CALLBACK_STAGES:
             return {
@@ -1476,25 +1575,16 @@ class OrderDialog:
                 and state.get("order_stage") == "awaiting_confirmation"
             ):
                 return OrderDialog._stale_summary_callback()
-            return {
-                "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
-                "error_code": "stale_callback",
-            }
+            return OrderDialog._stale_callback()
         if action in _DESTRUCTIVE_CALLBACK_ACTIONS:
             try:
                 pending = PendingDestructiveAction.model_validate(
                     state.get("pending_destructive_action")
                 )
             except ValidationError:
-                return {
-                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
-                    "error_code": "stale_callback",
-                }
+                return OrderDialog._stale_callback()
             if state.get("callback_confirmation_id") != pending.confirmation_id:
-                return {
-                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
-                    "error_code": "stale_callback",
-                }
+                return OrderDialog._stale_callback()
         if action in _SUMMARY_CALLBACK_ACTIONS:
             summary_session_id = state.get("summary_session_id")
             if (
@@ -1515,10 +1605,7 @@ class OrderDialog:
                 not isinstance(navigation_id, str)
                 or state.get("callback_confirmation_id") != navigation_id
             ):
-                return {
-                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
-                    "error_code": "stale_callback",
-                }
+                return OrderDialog._stale_callback()
         if action in {"suspend_menu", "suspend_cart", "enter_faq"}:
             authority = (
                 state.get("checkout_navigation_id")
@@ -1533,10 +1620,7 @@ class OrderDialog:
                 not isinstance(authority, str)
                 or state.get("callback_confirmation_id") != authority
             ):
-                return {
-                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
-                    "error_code": "stale_callback",
-                }
+                return OrderDialog._stale_callback()
         if action == "resume_checkout":
             navigation_id = state.get("checkout_navigation_id")
             if (
@@ -1544,10 +1628,7 @@ class OrderDialog:
                 or not isinstance(navigation_id, str)
                 or state.get("callback_confirmation_id") != navigation_id
             ):
-                return {
-                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
-                    "error_code": "stale_callback",
-                }
+                return OrderDialog._stale_callback()
         if action in _CHECKOUT_CALLBACK_ACTIONS:
             checkout_session_id = (
                 state.get("checkout_navigation_id")
@@ -1559,10 +1640,7 @@ class OrderDialog:
                 not isinstance(checkout_session_id, str)
                 or state.get("callback_confirmation_id") != checkout_session_id
             ):
-                return {
-                    "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
-                    "error_code": "stale_callback",
-                }
+                return OrderDialog._stale_callback()
         return None
 
     @staticmethod
@@ -1850,7 +1928,7 @@ class OrderDialog:
     @staticmethod
     def _stale_callback() -> dict[str, Any]:
         return {
-            "response": "Эта кнопка устарела. Используйте действия из последнего сообщения.",
+            "response": "Эта кнопка больше не актуальна. Чтобы продолжить, воспользуйтесь кнопкой «Меню».",
             "error_code": "stale_callback",
         }
 
@@ -2027,7 +2105,12 @@ class OrderDialog:
             return base
         quote_state = dict(state)
         quote_state.update(base)
-        refreshed = await self._prepare_quote(quote_state, contacts)
+        # Resume is a quote refresh just like return-to-summary and confirmation.
+        # It must therefore reuse the confirmed-unavailable recovery boundary rather
+        # than turning an authoritative menu error into the generic dialog fallback.
+        refreshed = await self._prepare_quote_or_recover_unavailable(
+            quote_state, contacts
+        )
         base.update(refreshed)
         return base
 
@@ -2949,6 +3032,193 @@ class OrderDialog:
             "error_code": None,
         }
 
+    async def _delivery_info(self, proposal: OrderIntentProposal) -> dict[str, Any]:
+        topic = proposal.delivery_info_topic
+        if topic == "fee":
+            fee = await self._settings.get_delivery_fee_minor()
+            response = f"Актуальная стоимость доставки: {_money(fee)}."
+        else:
+            settings = await self._settings.get_delivery_settings()
+            if topic == "schedule":
+                lines = ["Актуальное расписание доставки:"]
+                lines.extend(
+                    f"• {_WEEKDAY_NAMES[index].capitalize()}: "
+                    f"{_format_schedule_intervals(intervals)}"
+                    for index, intervals in enumerate(settings.schedule)
+                )
+                response = "\n".join(lines)
+            elif topic == "weekday_schedule":
+                weekday = proposal.delivery_weekday
+                if weekday not in _WEEKDAY_KEYS:
+                    return {
+                        "response": "Уточните, для какого дня нужно расписание доставки.",
+                        "error_code": "order_clarification",
+                    }
+                index = _WEEKDAY_KEYS.index(weekday)
+                response = (
+                    f"Доставка в {_WEEKDAY_NAMES[index]}: "
+                    f"{_format_schedule_intervals(settings.schedule[index])}."
+                )
+            elif topic == "minimum_lead_time":
+                response = (
+                    f"Минимальное время до доставки: {settings.min_lead_minutes} мин."
+                )
+            elif topic == "booking_horizon":
+                response = (
+                    "Доставку можно запланировать в пределах "
+                    f"{settings.booking_horizon_days} дн."
+                )
+            elif topic == "available_slots":
+                now = self._now()
+                dates = available_delivery_dates(now, settings)
+                if proposal.delivery_date is not None:
+                    dates = tuple(day for day in dates if day == proposal.delivery_date)
+                weekday = proposal.delivery_weekday
+                if weekday in _WEEKDAY_KEYS:
+                    index = _WEEKDAY_KEYS.index(weekday)
+                    dates = tuple(day for day in dates if day.weekday() == index)
+                if not dates:
+                    response = (
+                        "В пределах доступного горизонта свободных интервалов нет."
+                    )
+                else:
+                    lines = ["Фактически доступные интервалы доставки:"]
+                    for day in dates[:3]:
+                        slots = delivery_slots_for_date(day, now, settings)
+                        break_starts = tuple(
+                            slot
+                            for previous, slot in zip(slots, slots[1:])
+                            if slot - previous
+                            > timedelta(minutes=settings.slot_step_minutes)
+                        )
+                        visible = (
+                            slots
+                            if len(slots) <= 12
+                            else tuple(
+                                dict.fromkeys((*slots[:5], *break_starts, *slots[-5:]))
+                            )
+                        )
+                        rendered_slots = [slot.strftime("%H:%M") for slot in visible]
+                        if len(slots) > len(visible):
+                            rendered_slots.insert(5, "…")
+                        lines.append(f"• {day:%d.%m.%Y}: " + ", ".join(rendered_slots))
+                    response = "\n".join(lines)
+            elif topic == "nearest_slot":
+                nearest = nearest_delivery_slot(self._now(), settings)
+                if nearest is None:
+                    response = (
+                        "В пределах доступного горизонта свободных интервалов нет."
+                    )
+                else:
+                    response = (
+                        "Ближайшее доступное время доставки: "
+                        f"{_format_delivery_datetime(nearest)}."
+                    )
+            elif topic == "slot_availability":
+                requested_time = proposal.delivery_time
+                requested_date = proposal.delivery_date
+                if requested_time is None:
+                    return {
+                        "response": "Уточните, на какое время нужна доставка.",
+                        "error_code": "order_clarification",
+                    }
+                if requested_date is not None:
+                    requested_at = datetime.combine(
+                        requested_date, requested_time, settings.timezone
+                    )
+                    if is_delivery_slot_available(requested_at, self._now(), settings):
+                        response = (
+                            "Да, доставка доступна на "
+                            f"{_format_delivery_datetime(requested_at)}."
+                        )
+                    else:
+                        response = _unavailable_slot_response(
+                            requested_at,
+                            settings,
+                            delivery_slot_unavailability_reason(
+                                requested_at, self._now(), settings
+                            ),
+                        )
+                elif proposal.delivery_weekday in _WEEKDAY_KEYS:
+                    index = _WEEKDAY_KEYS.index(proposal.delivery_weekday)
+                    if any(
+                        start <= requested_time < end
+                        for start, end in settings.schedule[index]
+                    ):
+                        response = (
+                            f"Да. По {_WEEKDAY_LOCATIVE[index]} доставка возможна "
+                            f"в {requested_time:%H:%M} по регулярному расписанию."
+                        )
+                    else:
+                        response = (
+                            f"Нет. По {_WEEKDAY_LOCATIVE[index]} доставка осуществляется "
+                            f"{_format_regular_schedule(settings.schedule[index])}."
+                        )
+                else:
+                    return {
+                        "response": "Уточните день доставки.",
+                        "error_code": "order_clarification",
+                    }
+            else:
+                return {
+                    "response": "Уточните, какие актуальные условия доставки вас интересуют.",
+                    "error_code": "order_clarification",
+                }
+        return {"response": response, "error_code": None}
+
+    async def _recover_unavailable_cart(
+        self, state: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        cart = _cart_from_state(state)
+        async with self._menu_factory() as menu:
+            inspection = await menu.inspect_cart(
+                [
+                    CartItemInput(dish_id=item.dish_id, quantity=item.quantity)
+                    for item in cart
+                ]
+            )
+        unavailable = [
+            item for item in inspection.items if item.missing or not item.available
+        ]
+        if not inspection.has_unavailable_items or not unavailable:
+            return None
+        names = [
+            _display_name(item.name)
+            for item in unavailable
+            if isinstance(item.name, str) and item.name.strip()
+        ]
+        detail = " Недоступные позиции: " + ", ".join(names) + "." if names else ""
+        changes = _invalidated(state)
+        changes.update(
+            placement_confirmation_key=None,
+            placement_reconciliation_pending=False,
+            checkout_session_id=token_urlsafe(9),
+            checkout_suspended=False,
+            checkout_return_stage=None,
+            checkout_suspend_mode=None,
+            checkout_navigation_id=None,
+            summary_session_id=None,
+            stale_summary_navigation_id=None,
+            order_stage="editing_cart",
+            response=(
+                "Одна или несколько позиций больше недоступны."
+                f"{detail} Исправьте корзину, затем снова откройте итог заказа."
+            ),
+            error_code="item_unavailable",
+        )
+        return changes
+
+    async def _prepare_quote_or_recover_unavailable(
+        self, state: dict[str, Any], contacts: ContactData
+    ) -> dict[str, Any]:
+        try:
+            return await self._prepare_quote(state, contacts)
+        except MenuMcpToolError:
+            recovered = await self._recover_unavailable_cart(state)
+            if recovered is not None:
+                return recovered
+            raise
+
     async def _confirm(self, state: dict[str, Any]) -> dict[str, Any]:
         if state.get("order_stage") == "confirmed" and state.get("confirmed_order"):
             return {"response": CONFIRMED_MESSAGE, "error_code": None}
@@ -2994,7 +3264,9 @@ class OrderDialog:
         if not is_delivery_slot_available(contacts.requested_at, self._now(), delivery):
             return self._replacement_time_changes(state, delivery)
         previous = QuoteSnapshot.model_validate(state.get("quote_snapshot"))
-        refreshed = await self._prepare_quote(state, contacts)
+        refreshed = await self._prepare_quote_or_recover_unavailable(state, contacts)
+        if refreshed.get("order_stage") == "editing_cart":
+            return refreshed
         current = QuoteSnapshot.model_validate(refreshed["quote_snapshot"])
         if (
             current.fingerprint != previous.fingerprint
@@ -3004,7 +3276,7 @@ class OrderDialog:
             revised_state["draft_revision"] = int(state.get("draft_revision", 0)) + 1
             revised = await self._prepare_quote(revised_state, contacts)
             revised["draft_revision"] = revised_state["draft_revision"]
-            revised["response"] += "\nДанные изменились — подтвердите еще раз."
+            revised["response"] = _with_reconfirmation_warning(revised["response"])
             return revised
         confirmation_key = state.get("placement_confirmation_key")
         if not isinstance(confirmation_key, str) or not re.fullmatch(
@@ -3053,20 +3325,16 @@ class OrderDialog:
                 )
                 revised = await self._prepare_quote(revised_state, contacts)
                 revised["draft_revision"] = revised_state["draft_revision"]
-                revised["response"] += "\nДанные изменились — подтвердите ещё раз."
+                revised["response"] = _with_reconfirmation_warning(revised["response"])
                 return revised
             if placement.outcome == "item_unavailable":
-                changes = _invalidated(state)
-                changes.update(
-                    order_stage="editing_cart",
-                    summary_session_id=None,
-                    response=(
-                        "Одна из позиций больше недоступна. Исправьте корзину, "
-                        "затем снова откройте итог заказа."
-                    ),
-                    error_code="item_unavailable",
-                )
-                return changes
+                recovered = await self._recover_unavailable_cart(state)
+                if recovered is not None:
+                    return recovered
+                return {
+                    "response": SAFE_ORDER_ERROR,
+                    "error_code": "placement_error",
+                }
             if placement.outcome == "delivery_slot_invalid":
                 return self._replacement_time_changes(state, delivery)
             if placement.outcome == "retryable_failure":
@@ -3200,21 +3468,17 @@ class OrderDialog:
             revised_state["draft_revision"] = int(state.get("draft_revision", 0)) + 1
             revised = await self._prepare_quote(revised_state, contacts)
             revised["draft_revision"] = revised_state["draft_revision"]
-            revised["response"] += "\nДанные изменились — подтвердите еще раз."
+            revised["response"] = _with_reconfirmation_warning(revised["response"])
             return revised
         if placement.outcome == "item_unavailable":
-            changes = _invalidated(state)
-            changes.update(
-                placement_reconciliation_pending=False,
-                order_stage="editing_cart",
-                summary_session_id=None,
-                response=(
-                    "Одна из позиций больше недоступна. Исправьте корзину, "
-                    "затем снова откройте итог заказа."
-                ),
-                error_code="item_unavailable",
-            )
-            return changes
+            recovered = await self._recover_unavailable_cart(state)
+            if recovered is not None:
+                return recovered
+            return {
+                "placement_reconciliation_pending": False,
+                "response": SAFE_ORDER_ERROR,
+                "error_code": "placement_error",
+            }
         if placement.outcome == "delivery_slot_invalid":
             delivery = await self._settings.get_delivery_settings()
             replacement = self._replacement_time_changes(state, delivery)

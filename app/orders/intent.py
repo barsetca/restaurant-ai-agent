@@ -31,12 +31,42 @@ INTENT_SYSTEM_PROMPT = """Ты контекстный классификатор
 Верни только структурированный outcome по схеме. Ты не изменяешь корзину и не считаешь цены.
 Учитывай безопасный JSON-контекст: текущий этап, ожидаемый ввод, наличие корзины,
 недавние семантические события и allowlist действий. Никогда не предлагай действие вне allowlist.
-Действия: faq, browse_menu, search_menu, dish_info, referenced_dish_info, add, set_quantity, decrement,
+Действия: faq, delivery_info, browse_menu, search_menu, dish_info, referenced_dish_info, add, set_quantity, decrement,
 remove, clear, view_cart, checkout, cancel, new_order.
 previous_order означает вопрос о ранее подтвержденном снимке заказа, а не о текущей корзине.
 Для каждого блюда сохрани исходную словоформу в name, а в lookup_query верни краткую
 словарную форму для поиска: именительный падеж, обычно единственное число. Не придумывай блюда.
 Если намерение неоднозначно, верни clarify с кратким естественным вопросом на русском.
+faq означает информационное обслуживание клиента ресторана. Выбирай faq по смыслу
+вопроса, даже если не знаешь, существует ли ответ в базе FAQ: наличие ответа проверит
+отдельный grounded FAQ Assistant. Акции, промокоды, программа лояльности, правила и
+общая информация о ресторане относятся к faq. Не отправляй посторонние вопросы в faq.
+Для понятного информационного вопроса о ресторане всегда выбирай faq, а не clarify:
+неопределённость в том, есть ли акция, правило или ответ в базе, не делает сам вопрос
+неоднозначным. clarify оставляй только для реального недостающего выбора или действия
+пользователя, а не для уточнения границ ресторанной информации.
+Сначала обязательно укажи information_domain для всего запроса. restaurant_information
+означает, что пользователь как гость или клиент спрашивает об обслуживании именно этого
+ресторана (его меню, правилах, акциях, зале или доставке). Не выбирай его только из-за
+темы еды, ресторанов, меню, акций или доставки: рецепты для дома, история кухни,
+ресторанный бизнес, создание домашнего меню и общие советы — outside_domain. Явное
+«ваш» не обязательно: учитывай безопасный диалоговый контекст и естественное обращение
+к ресторану. restaurant_action — действие с меню, корзиной или заказом;
+outside_domain — запрос не к этому ресторану; uncertain — только реальная неоднозначность.
+delivery_info используй только для актуальных операционных данных доставки: стоимость,
+расписание доставки, расписание конкретного дня недели, минимальный lead time, booking
+horizon, ближайший слот, явно запрошенный список слотов или возможность в конкретный
+день и час. Заполни delivery_info_topic; для конкретного дня недели заполни
+delivery_weekday; для конкретной даты — delivery_date; для проверки времени —
+delivery_time. Используй schedule для недельного расписания, weekday_schedule для
+расписания дня, available_slots только когда просят список, nearest_slot для ближайшего
+времени и slot_availability для вопроса «можно ли ... в ...». Часы работы зала — faq.
+Если в SAFE_ORDER_CONTEXT_JSON есть current_local_datetime, обязательно разрешай
+«сегодня» и «завтра» в точную delivery_date в timezone ресторана; для available_slots
+с датой заполни delivery_date без delivery_time.
+Если запрос относится к ресторанной информации, но ты не можешь выбрать более точное
+действие, предпочти faq. В крайнем случае верни unsupported с reason=
+restaurant_information_request; это не утверждение о наличии ответа в FAQ.
 Если запрос не поддержан или контекста недостаточно, верни unsupported. Уточняющий текст
 не должен повторять персональные данные, внутренние идентификаторы или вымышленные факты.
 Для item actions заполняй items, а query/category/dietary_tags оставляй нейтральными.
@@ -52,7 +82,8 @@ add означает увеличить количество: «еще одну�
 Сообщение о прошлом действии (например, «я добавлял ...») само по себе не является новой
 командой изменить корзину: при неоднозначности уточни намерение.
 «убери один X» = decrement; «убери X из корзины» = remove.
-Вопросы о часах, доставке и ресторане = faq.
+Общие вопросы о правилах доставки и ресторане = faq; актуальные операционные значения
+доставки = delivery_info по правилам выше.
 Для dish_info различай намерение: card — открыть/показать карточку или вид блюда;
 price — цена; ingredients — состав; allergens — аллергены; availability — доступность;
 ingredient_presence — вопрос о конкретном ингредиенте; full — только общий запрос.
@@ -91,6 +122,7 @@ _REPAIRABLE_VALIDATION_RULES = frozenset(
         "invalid_item_count_for_single_item_action",
         "missing_quantity_for_set_quantity",
         "missing_selector_for_search_menu",
+        "invalid_delivery_info_payload",
     }
 )
 _ITEM_PAYLOAD_ACTIONS = frozenset(
@@ -203,6 +235,10 @@ def _normalized_action_payload(
             "dietary_tags": [],
             "dish_info_mode": result.dish_info_mode,
             "ingredient_query": result.ingredient_query,
+            "delivery_info_topic": None,
+            "delivery_weekday": None,
+            "delivery_date": None,
+            "delivery_time": None,
         }
     if result.action in _SELECTOR_PAYLOAD_ACTIONS:
         return {
@@ -212,6 +248,23 @@ def _normalized_action_payload(
             "dietary_tags": result.dietary_tags,
             "dish_info_mode": "full",
             "ingredient_query": None,
+            "delivery_info_topic": None,
+            "delivery_weekday": None,
+            "delivery_date": None,
+            "delivery_time": None,
+        }
+    if result.action == "delivery_info":
+        return {
+            "items": [],
+            "query": None,
+            "category": None,
+            "dietary_tags": [],
+            "dish_info_mode": "full",
+            "ingredient_query": None,
+            "delivery_info_topic": result.delivery_info_topic,
+            "delivery_weekday": result.delivery_weekday,
+            "delivery_date": result.delivery_date,
+            "delivery_time": result.delivery_time,
         }
     return {
         "items": [],
@@ -220,6 +273,10 @@ def _normalized_action_payload(
         "dietary_tags": [],
         "dish_info_mode": "full",
         "ingredient_query": None,
+        "delivery_info_topic": None,
+        "delivery_weekday": None,
+        "delivery_date": None,
+        "delivery_time": None,
     }
 
 
@@ -283,6 +340,11 @@ def _safe_debug_response_json(result: ApiContextualIntentResult) -> str:
         "reason": result.reason,
         "dish_info_mode": result.dish_info_mode,
         "ingredient_query": redacted(result.ingredient_query),
+        "delivery_info_topic": result.delivery_info_topic,
+        "delivery_weekday": result.delivery_weekday,
+        "delivery_date": result.delivery_date.isoformat() if result.delivery_date else None,
+        "delivery_time": result.delivery_time.isoformat() if result.delivery_time else None,
+        "information_domain": result.information_domain,
     }
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if len(encoded) <= _MAX_DEBUG_RESPONSE_JSON_CHARACTERS:
@@ -330,6 +392,34 @@ def _api_result_validation_facts(
             (result.dish_info_mode == "ingredient_presence")
             == (result.ingredient_query is not None)
         )
+        delivery_fields_valid = (
+            result.action == "delivery_info"
+            and result.delivery_info_topic is not None
+            and (
+                result.delivery_info_topic != "weekday_schedule"
+                or result.delivery_weekday is not None
+            )
+            and (
+                result.delivery_weekday is None
+                or result.delivery_info_topic
+                in {"weekday_schedule", "available_slots", "slot_availability"}
+            )
+            and (result.delivery_date is None or result.delivery_info_topic in {"available_slots", "slot_availability"})
+            and (result.delivery_time is None or result.delivery_info_topic == "slot_availability")
+            and (
+                result.delivery_info_topic != "slot_availability"
+                or (
+                    result.delivery_time is not None
+                    and (result.delivery_date is not None or result.delivery_weekday is not None)
+                )
+            )
+        ) or (
+            result.action != "delivery_info"
+            and result.delivery_info_topic is None
+            and result.delivery_weekday is None
+            and result.delivery_date is None
+            and result.delivery_time is None
+        )
         if (
             result.action is None
             or result.clarification_type is not None
@@ -337,8 +427,15 @@ def _api_result_validation_facts(
             or result.reason is not None
             or result.operations
             or not dish_fields_valid
+            or not delivery_fields_valid
         ):
-            return quantity_present, quantity_valid, "invalid_action_variant_payload"
+            return (
+                quantity_present,
+                quantity_valid,
+                "invalid_delivery_info_payload"
+                if result.action == "delivery_info"
+                else "invalid_action_variant_payload",
+            )
         if not quantities_in_range:
             return quantity_present, quantity_valid, "quantity_out_of_range"
         rule = action_validation_rule(
@@ -362,6 +459,10 @@ def _api_result_validation_facts(
             and result.reason is None
             and result.dish_info_mode == "full"
             and result.ingredient_query is None
+            and result.delivery_info_topic is None
+            and result.delivery_weekday is None
+            and result.delivery_date is None
+            and result.delivery_time is None
         )
         if not root_is_neutral:
             return False, False, "invalid_actions_variant_payload"
@@ -408,6 +509,10 @@ def _api_result_validation_facts(
             and result.reason is None
             and result.dish_info_mode == "full"
             and result.ingredient_query is None
+            and result.delivery_info_topic is None
+            and result.delivery_weekday is None
+            and result.delivery_date is None
+            and result.delivery_time is None
         )
         return (
             quantity_present,
@@ -426,6 +531,10 @@ def _api_result_validation_facts(
         and result.reason is not None
         and result.dish_info_mode == "full"
         and result.ingredient_query is None
+        and result.delivery_info_topic is None
+        and result.delivery_weekday is None
+        and result.delivery_date is None
+        and result.delivery_time is None
     )
     return (
         quantity_present,
@@ -480,7 +589,7 @@ def api_result_to_outcome(result: ApiContextualIntentResult) -> ContextualOutcom
         ):
             raise ValueError("Invalid structured action outcome")
         return ActionOutcome.model_validate(
-            {"action": result.action, **normalized_payload}
+            {"action": result.action, "information_domain": result.information_domain, **normalized_payload}
         )
     if result.kind == "actions":
         if (
@@ -495,6 +604,7 @@ def api_result_to_outcome(result: ApiContextualIntentResult) -> ContextualOutcom
         ):
             raise ValueError("Invalid structured actions outcome")
         return ActionsOutcome(
+            information_domain=result.information_domain,
             operations=[
                 CartMutationOperation(
                     action=operation.action,
@@ -519,6 +629,7 @@ def api_result_to_outcome(result: ApiContextualIntentResult) -> ContextualOutcom
         return ClarifyOutcome(
             clarification_type=result.clarification_type,
             question=result.question,
+            information_domain=result.information_domain,
         )
     if (
         result.action is not None
@@ -532,7 +643,7 @@ def api_result_to_outcome(result: ApiContextualIntentResult) -> ContextualOutcom
         or result.reason is None
     ):
         raise ValueError("Invalid structured unsupported outcome")
-    return UnsupportedOutcome(reason=result.reason)
+    return UnsupportedOutcome(reason=result.reason, information_domain=result.information_domain)
 
 
 class LlmOrderIntentExtractor:
@@ -575,6 +686,14 @@ class LlmOrderIntentExtractor:
             try:
                 return api_result_to_outcome(result)
             except RepairableDomainValidationError as exc:
+                logger.info(
+                    "Order intent payload recovery diagnostic",
+                    extra={
+                        "information_action": result.action,
+                        "validation_rule": exc.validation_rule,
+                        "payload_retry": attempt == 0,
+                    },
+                )
                 if attempt == 1:
                     raise
                 messages = [
@@ -589,7 +708,6 @@ class LlmOrderIntentExtractor:
                     messages[-1],
                 ]
         raise RuntimeError("Unreachable order intent retry state")
-
 
 _EXACT_ACTIONS: dict[str, str] = {
     "/start": "start",
@@ -719,6 +837,8 @@ async def safe_extract(
     )
 
     if isinstance(outcome, ClarifyOutcome):
+        if outcome.information_domain == "outside_domain":
+            return OrderIntentProposal(action="unknown", confidence="low", information_domain="outside_domain")
         question = outcome.question
         if contains_obvious_sensitive_data(question) or _INTERNAL_TERM_PATTERN.search(
             question
@@ -729,10 +849,13 @@ async def safe_extract(
         return OrderIntentProposal(
             action="unknown",
             confidence="low",
+            information_domain=outcome.information_domain,
             clarification=question,
         )
     if isinstance(outcome, UnsupportedOutcome):
-        return OrderIntentProposal(action="unknown", confidence="low")
+        if outcome.information_domain == "restaurant_information":
+            return OrderIntentProposal(action="faq", information_domain=outcome.information_domain)
+        return OrderIntentProposal(action="unknown", confidence="low", information_domain=outcome.information_domain)
     if isinstance(outcome, ValidationOutcome):
         if outcome.validation_rule == "quantity_out_of_range":
             return OrderIntentProposal(
@@ -795,12 +918,28 @@ async def safe_extract(
             confidence="low",
             clarification="Это действие сейчас недоступно. Уточните, что вы хотите сделать.",
         )
+    if outcome.action == "faq":
+        if outcome.information_domain != "restaurant_information":
+            logger.info(
+                "Information route recovery diagnostic",
+                extra={
+                    "information_action": "faq",
+                    "information_domain": outcome.information_domain,
+                    "final_route": "unknown",
+                },
+            )
+            return OrderIntentProposal(action="unknown", confidence="low", information_domain=outcome.information_domain)
     return OrderIntentProposal(
         action=outcome.action,
+        information_domain=outcome.information_domain,
         items=outcome.items,
         query=outcome.query,
         category=outcome.category,
         dietary_tags=outcome.dietary_tags,
         dish_info_mode=outcome.dish_info_mode,
         ingredient_query=outcome.ingredient_query,
+        delivery_info_topic=outcome.delivery_info_topic,
+        delivery_weekday=outcome.delivery_weekday,
+        delivery_date=outcome.delivery_date,
+        delivery_time=outcome.delivery_time,
     )

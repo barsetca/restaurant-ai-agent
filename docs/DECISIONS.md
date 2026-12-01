@@ -1,6 +1,53 @@
 # Architecture Decision Log
 
+## ADR-056 / D121 — Final M7 and technical MVP owner acceptance
+
+**Дата:** 2026-12-01. **Статус:** OWNER APPROVED / ACCEPTED. **Контекст:** P14.2 recorded 735 unit PASS and P14.4 recorded 22 isolated integration PASS (757 distinct-run aggregate); all required owner LIVE checks and P13 cleanup/final DEV verification are confirmed PASS. **Решение владельца:** M7.3, M7 и technical MVP Restaurant AI Agent приняты. M1–M6 and M7.1/M7.2 retain their accepted status; therefore M1–M7 are ACCEPTED. **Последствия:** known functional blockers are absent. D120 remains binding: UX03/D119 and QA-109-01–04 stay DEFERRED / NOT RESOLVED. Existing MVP limits and backlog (UX01, UX08, FEATURE-01/02, QA-35, PTB warnings, checkpoint retention/pruning, free-text PII residual risk, single-instance deployment and absent asynchronous Calendar status notifications) are owner-confirmed limitations, not hidden defects. This decision does not claim educational-project presentation, publication or submission complete.
+
+## D120 — MVP Closure Priority / Partial UX03 Deferral
+
+**Дата:** 2026-12-01. **Статус:** OWNER APPROVED / IMPLEMENTED. UX03/D119 и QA-109-01–04 отложены в backlog; A5.2 остаётся PARTIAL / DEFERRED. Незавершённый structured-diagnostics code удалён, validation behavior восстановлен из verified snapshot 108. UX05/D118 и UX10/D117 сохраняются и требуют owner LIVE. Текущая FAQ `active` semantics сохраняется: неизвестные значения трактуются как inactive; изменение правила требует отдельного owner decision.
+
+## ADR-055 — M7.3-A5 final UX corrections (D117–D119)
+
+**Дата:** 2026-12-01. **Статус:** OWNER APPROVED / IMPLEMENTED / OWNER FINAL UX ACCEPTANCE REQUIRED.** D117 replaces only stale-callback copy and retains Menu as existing global navigation. D118 keeps Admin CSRF rejection/status/security unchanged but uses existing protected HTML rendering. D119 exposes only allowlisted source-validation diagnostics and only claims no changes for pre-transaction validation failures; technical errors stay generic. No schema, dependency, sync algorithm, routing or external-service contract changes are authorized.
+
+## ADR-054 — M7.3-P11.1 final regression alignment and Admin sync feedback (D114–D116)
+
+**Дата:** 2026-12-01. **Статус:** OWNER APPROVED / IMPLEMENTED / FULL REGRESSION INCOMPLETE.
+
+- **D114:** historical persistence assertions follow the established D107 contract: FAQ technical failure returns and checkpoints `TECHNICAL_FALLBACK_MESSAGE`; unsupported input returns the restaurant-capabilities message. Production fallback behavior is unchanged.
+- **D115:** correct only the three reported lint errors; do not run mass lint fixes or mass formatting. Existing formatter debt remains deferred and must be reported accurately.
+- **D116:** retain the server-rendered Admin forms and add minimal progressive enhancement only. A per-response cryptographic CSP nonce authorizes a fixed inline script without `unsafe-inline`/third-party script sources. On submit it announces progress, changes the active label, disables all sync buttons and prevents duplicate submission; `pageshow` restores a BFCache page. JavaScript-off submission remains normal. Existing server gate, authentication, CSRF, parsing, safe failures and HTTP status codes remain authoritative.
+
+Success results show existing counters plus actual UTC completion time and a monotonic server duration. UTC is explicit because the current Admin request context does not safely expose the restaurant timezone; no PostgreSQL formatting dependency is added. No schema, migration, dependency, external service or sync atomicity change is authorized.
+
+**D114 extension, 2026-12-01:** three additionally discovered historical tests align to D106/D107 typed contracts without production change. A restaurant-information `UnsupportedOutcome` must explicitly carry `information_domain="restaurant_information"` before FAQ routing; legacy/default `uncertain` remains fail-closed unknown. API transport fixtures for cart/menu actions must explicitly carry `restaurant_action`; `ApiContextualIntentResult` intentionally defaults absent legacy domain fields to `uncertain`, while typed compatibility `ActionOutcome` has a distinct default. This extension does not restore a fallback mechanism or broaden FAQ authority.
+
+**D116 owner acceptance, 2026-12-01:** owner LIVE accepted Admin Sync Feedback UX04 for MVP after the D116 implementation. This acceptance concerns normal browser progress feedback; separate browser error-path LIVE exercise was not performed and continues to rely on the automated Admin regression coverage. No new implementation decision, security relaxation or scope expansion follows from the acceptance.
+
+## D113 — Checkout Recovery Path Consistency
+**Дата:** 2026-11-30. **Статус:** APPROVED BY OWNER / IMPLEMENTED. Every quote refresh which can surface a confirmed unavailable menu item, including suspended checkout resume, must use the existing `_prepare_quote_or_recover_unavailable` boundary. A generic MCP error remains technical unless `inspect_cart` confirms unavailable/missing items. No placement, sync, schema or callback protocol change is introduced.
+
+## D110–D112 — Final single-model selection and evaluation closure
+**Дата:** 2026-11-30. **Статус:** APPROVED BY OWNER / IMPLEMENTED. Comparative evidence selected `gpt-4.1` as the one generative model for intent and FAQ generation; no model routing or fallback is introduced. D111 corrects evaluator A07 to existing `dish_info` routing, not FAQ. D112 closes further model comparison; next evidence is final `gpt-4.1` evaluation then Owner M7 acceptance.
+
+## D110 — Comparative LLM Evaluation Before Model Selection
+**Дата:** 2026-11-30. **Статус:** APPROVED BY OWNER. Разрешён изолированный read-only comparison `gpt-4.1-mini`, `gpt-4.1`, `gpt-5-mini` с одинаковыми production prompt/contracts/fixtures; он не меняет `.env`, production model или architecture and does not select a model automatically.
+
+## ADR-053 — M7.3-A3 semantic domain and delivery intent correction (D106–D109)
+**Дата:** 2026-11-30. **Статус:** OWNER APPROVED / IMPLEMENTED / TARGETED AUTOMATED PASS / OWNER REAL LLM EVALUATION REQUIRED. The primary strict structured intent result now contains semantic `information_domain`; only `restaurant_information` permits FAQ. `unsupported`, ambiguity, a classifier failure and `uncertain` never authorize FAQ/persistence. This removes D102's second LLM call and its fail-open/bypass paths. Delivery adds bounded `nearest_slot` and `slot_availability` topics with validated day/time parameters; the existing calculator remains authoritative. User responses distinguish off-domain, unknown restaurant information and technical error. D103 remains one repair attempt only for malformed transport payloads. `scripts.evaluate_m7_3_a3` is read-only and uses the production extractor with isolated delivery fixtures; it must pass before LIVE retest.
+
+## ADR-052 — M7.3-A2 final LIVE retest corrections (D102–D105)
+**Дата:** 2026-11-30. **Статус:** OWNER APPROVED / IMPLEMENTED / TARGETED AUTOMATED PASS / OWNER LIVE RETEST REQUIRED. D102 adds a bounded second structured domain classification only after a primary FAQ/clarify/unsupported result: clear restaurant information recovers to FAQ; `outside_domain` is unknown; normal order actions receive no extra LLM call. FAQ coverage and grounded answering remain unchanged. D103 classifies malformed `delivery_info` payloads as repairable and permits exactly one existing structured-output retry; a second invalid payload fails closed as unknown. D104 extends confirmed-unavailable recovery to return-to-summary and placement reconciliation, invalidates prior checkout authority, preserves cart/contacts, and exposes both inline Menu/Cart and the persistent reply keyboard. D105 limits work to affected tests and an owner LIVE retest; no schema, migration, MCP, Calendar, D76/D77 or checkpoint contract changes are authorized.
+
+## ADR-051 — M7.3-A1 final LIVE acceptance corrections (D96–D101)
+**Дата:** 2026-11-30. **Статус:** OWNER APPROVED / IMPLEMENTED / TARGETED AUTOMATED PASS / OWNER LIVE RETEST REQUIRED. D96 separates restaurant-information intent from FAQ answer availability: the classifier routes supported restaurant information to FAQ, with only typed `restaurant_information_request` as a controlled fallback; unrelated `unknown` is never globally redirected. D97 makes PostgreSQL Menu/Restaurant Settings, the existing Delivery Slots Calculator, FAQ/Qdrant and immutable Order snapshots authoritative in their existing domains. A typed read-only `delivery_info` handler reads current fee/settings per request and delegates slot calculation; stale FAQ is not a fallback. D98 catches only quote-refresh `MenuMcpToolError`, uses existing `inspect_cart`, and enters existing cart editing only after authoritative unavailable/missing confirmation while invalidating old quote/summary authority and preserving cart/contacts. D99 places an explicit warning before every updated reconfirmation summary, including placement-service reconfirmation. D100 implements only the Admin Sheets new-tab link; UX-01/03/04/05 remain deferred. D101 limits A1 to targeted tests; owner retest and full final regression remain separate. No schema/MCP/placement/D76/D77/Calendar/checkpoint contract changes are authorized or made.
+
 Записывать новые решения в формате: дата, ID, контекст, решение, последствия, статус. Не переписывать задним числом принятые решения; изменение оформлять новой записью.
+
+## ADR-050 — Owner acceptance of M7.2
+**Дата:** 2026-11-27. **Статус:** принято владельцем. Владелец явно подтвердил приёмку M7.2 перед авторизацией M7.3. Запись фиксирует фактический acceptance status, а не создаёт нового product/architecture decision. M7 и MVP остаются pending до Owner LIVE-A–E.
 
 ## ADR-001 — Один backend + отдельный MCP process
 **Дата:** 2026-11-17. **Статус:** принято. FastAPI + Telegram + LangGraph в одном приложении; локальный Python MCP SDK server через stdio. Нет платформы микросервисов.
@@ -281,3 +328,13 @@ UX-A5-04: prompt clarification, not a new parser or keyword classifier, makes a 
 Владелец принял M6: D62–D77 реализованы в согласованном MVP scope; M1–M6 ACCEPTED, M7 NOT STARTED. Final post-fix evidence, предоставленное владельцем: 624 unit PASS, 20 isolated PostgreSQL/Qdrant integration PASS, всего 644 PASS без failed/skipped; 17 existing PTB warnings accepted. Owner LIVE acceptance: 45/45 PASS (38 до M6.3-B и 7 post-fix), Google API CREATE 200 / READ 200 / DELETE 204, Compose PASS, migration `0004` applied, backend rebuild/recreate PASS.
 
 QA-34, QA-36–QA-40 closed; QA-35 remains deferred baseline formatting debt under D60. Accepted limitations: single-instance worker, historical checkpoint PII retention/pruning, no asynchronous Telegram Calendar-status notifications, FEATURE-01/02 backlog, ambiguous free-text PII residual risk, accepted PTB warnings and D77 recovery exception. Следующий шаг — только M7 design и owner approval до implementation.
+
+## ADR-049 / D79–D95 — M7 Administration, Data Synchronization and MVP Completion Design
+
+**Дата:** 2026-11-26. **Статус:** OWNER APPROVED; M7.1 ACCEPTED by owner from snapshot 094; M7.2 IMPLEMENTED / TARGETED TESTED / OWNER REVIEW REQUIRED; M7.3 NOT STARTED; M7 NOT ACCEPTED.
+
+D79–D80 определяют M7 как финальный функциональный milestone MVP из M7.1 Menu & Settings Synchronization, M7.2 Administration & FAQ Completion и M7.3 Final Regression & MVP Acceptance. D81 явно отклоняет первоначальную отдельную форму FAQ: FAQ редактируется в read-only для service account Google Sheets и синхронизируется из будущего Admin UI. D82–D84 утверждают одну server-rendered FastAPI panel, disabled-by-default Basic Auth + CSRF + safe comparison + local/HTTPS policy и три независимые ручные операции FAQ/Menu/Settings.
+
+D85–D89 утверждают fixed Menu/Settings contracts, полную validation до mutation, stable `source_row_id`, UUID-preserving upsert, деактивацию отсутствующих Menu строк без удаления, rejection пустого Menu при допустимом all-unavailable source, шесть existing runtime Settings keys/validators и первоначальные fixtures из 15 DEV dishes и DEV settings. D90 сохраняет schema head `0004` без migration. D91 оставляет unanswered questions в существующей таблице и исключает live operator chat. D92 явно утверждает metadata-only FAQ technical logging без raw question/PII, сохраняя ограничение неоднозначного free-text PII.
+
+D93 сохраняет M1–M6 runtime invariants, stale summary, D76 reconciliation и D77 recovery. D94 требует targeted tests в M7.1/M7.2 и full regression + structured owner LIVE только в M7.3. D95 завершает MVP этапом M7 и не переоткрывает accepted backlog без объективной необходимости и owner approval. Владелец отдельно принял M7.1 на основании snapshot 094 и разрешил M7.2; это incremental acceptance, а не приёмка M7 или M7.3. Детальные contracts, implemented routes и acceptance matrix зафиксированы в `docs/M7_DESIGN_HANDOFF.md`.

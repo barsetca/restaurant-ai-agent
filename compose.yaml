@@ -21,7 +21,7 @@ services:
         target: /run/secrets/restaurant-ai-agent-dev-bca3ed05c181.json
         read_only: true
     ports:
-      - "${APP_PORT:-8000}:8000"
+      - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy

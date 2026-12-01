@@ -9,10 +9,15 @@ from langgraph.graph.state import CompiledStateGraph
 
 from app.agent.router import route_message
 from app.agent.state import AgentIntent, AgentState
-from app.rag.answer_service import FALLBACK_MESSAGE
 from app.orders.context import append_interaction
 from app.orders.contracts import InteractionEvent, OrderActionPlan, OrderIntentProposal
 from app.orders.dialog import OrderDialog
+from app.rag.answer_service import (
+    FALLBACK_MESSAGE,
+    TECHNICAL_FALLBACK_MESSAGE,
+    FaqOutcomeObserver,
+    emit_faq_outcome,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +50,7 @@ def build_agent_graph(
     checkpointer: BaseCheckpointSaver | None = None,
     *,
     order_dialog: OrderDialog | None = None,
+    faq_outcome_observer: FaqOutcomeObserver | None = None,
 ) -> CompiledStateGraph:
     def replay_result(state: AgentState) -> tuple[bool, str, str | None]:
         update_id = state.get("update_id")
@@ -186,8 +192,14 @@ def build_agent_graph(
                 "Agent route diagnostic",
                 extra={"final_route": "faq", "fallback_reason": "faq_unavailable"},
             )
+            await emit_faq_outcome(
+                faq_outcome_observer,
+                state["user_message"],
+                "unavailable",
+                "faq_unavailable",
+            )
             return record_update(
-                state, {"response": FALLBACK_MESSAGE, "error_code": "faq_unavailable"}
+                state, {"response": TECHNICAL_FALLBACK_MESSAGE, "error_code": "faq_unavailable"}
             )
         try:
             response = await faq_assistant.answer(state["user_message"])
@@ -201,8 +213,14 @@ def build_agent_graph(
                     "fallback_reason": "faq_error",
                 },
             )
+            await emit_faq_outcome(
+                faq_outcome_observer,
+                state["user_message"],
+                "error",
+                "faq_error",
+            )
             return record_update(
-                state, {"response": FALLBACK_MESSAGE, "error_code": "faq_error"}
+                state, {"response": TECHNICAL_FALLBACK_MESSAGE, "error_code": "faq_error"}
             )
         if not response or response == FALLBACK_MESSAGE:
             logger.info(
@@ -247,7 +265,7 @@ def build_agent_graph(
             },
         )
         return record_update(
-            state, {"response": FALLBACK_MESSAGE, "error_code": "unsupported_message"}
+            state, {"response": "Я виртуальный помощник ресторана. Могу ответить на вопросы о нашем ресторане, меню, доставке и помочь оформить заказ.", "error_code": "unsupported_message"}
         )
 
     async def replay_node(state: AgentState) -> dict[str, Any]:

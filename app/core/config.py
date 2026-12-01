@@ -12,11 +12,16 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     app_env: str = "development"
     app_host: str = "0.0.0.0"
     app_port: int = 8000
+    admin_enabled: bool = False
+    admin_username: str | None = None
+    admin_password: str | None = Field(default=None, repr=False)
+    admin_csrf_secret: str | None = Field(default=None, repr=False)
     log_level: str = "INFO"
     database_url: str | None = None
     menu_media_root: Path | None = None
@@ -26,7 +31,7 @@ class Settings(BaseSettings):
     thread_id_hmac_key_id: str = "v1"
     faq_enabled: bool = False
     openai_api_key: str | None = None
-    openai_chat_model: str = "gpt-4.1-mini"
+    openai_chat_model: str = "gpt-4.1"
     llm_debug_response_json: bool = False
     openai_embedding_model: str = "text-embedding-3-small"
     openai_embedding_dimensions: int = Field(default=1536, gt=0)
@@ -58,6 +63,35 @@ class Settings(BaseSettings):
     def validate_enabled_integrations(self) -> "Settings":
         if not self.database_url:
             raise ValueError("DATABASE_URL is required")
+        if self.admin_enabled:
+            missing = [
+                name
+                for name, value in (
+                    ("ADMIN_USERNAME", self.admin_username),
+                    ("ADMIN_PASSWORD", self.admin_password),
+                    ("ADMIN_CSRF_SECRET", self.admin_csrf_secret),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError("ADMIN_ENABLED=true requires: " + ", ".join(missing))
+            if len(self.admin_password or "") < 12:
+                raise ValueError("ADMIN_PASSWORD must contain at least 12 characters")
+            if any(
+                ord(character) < 0x20 or ord(character) > 0x7E
+                for character in self.admin_password or ""
+            ):
+                raise ValueError(
+                    "ADMIN_PASSWORD must use printable ASCII characters only"
+                )
+            if len(self.admin_csrf_secret or "") < 32:
+                raise ValueError(
+                    "ADMIN_CSRF_SECRET must contain at least 32 characters"
+                )
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.admin_username or ""):
+                raise ValueError(
+                    "ADMIN_USERNAME must be a safe 1-64 character identifier"
+                )
         if self.telegram_enabled and not self.telegram_bot_token:
             raise ValueError(
                 "TELEGRAM_BOT_TOKEN is required when TELEGRAM_ENABLED=true"

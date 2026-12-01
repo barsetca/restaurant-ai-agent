@@ -7,6 +7,7 @@ import gspread
 from pydantic import ValidationError
 
 from app.rag.schemas import FaqEntry, FaqSourceResult
+from app.synchronization.sources import TimeoutHTTPClient
 
 EXPECTED_HEADERS = ("id", "category", "question", "answer", "updated_at", "active")
 
@@ -63,11 +64,20 @@ def parse_faq_rows(rows: list[dict[str, Any]]) -> FaqSourceResult:
     if errors:
         detail = "; ".join(errors[:10])
         raise FaqSourceValidationError(f"FAQ validation failed: {detail}")
-    return FaqSourceResult(entries=entries, inactive=inactive, skipped_empty=skipped_empty)
+    return FaqSourceResult(
+        entries=entries,
+        inactive=inactive,
+        skipped_empty=skipped_empty,
+    )
 
 
 class GoogleSheetsFaqSource:
-    def __init__(self, spreadsheet_id: str, credentials_path: str, worksheet_name: str = "FAQ") -> None:
+    def __init__(
+        self,
+        spreadsheet_id: str,
+        credentials_path: str,
+        worksheet_name: str = "FAQ",
+    ) -> None:
         self._spreadsheet_id = spreadsheet_id
         self._credentials_path = credentials_path
         self._worksheet_name = worksheet_name
@@ -77,9 +87,15 @@ class GoogleSheetsFaqSource:
             client = gspread.service_account(
                 filename=self._credentials_path,
                 scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"],
+                http_client=TimeoutHTTPClient,
             )
-            worksheet = client.open_by_key(self._spreadsheet_id).worksheet(self._worksheet_name)
-            rows = worksheet.get_all_records(expected_headers=list(EXPECTED_HEADERS), numericise_ignore=["all"])
+            worksheet = client.open_by_key(self._spreadsheet_id).worksheet(
+                self._worksheet_name
+            )
+            rows = worksheet.get_all_records(
+                expected_headers=list(EXPECTED_HEADERS),
+                numericise_ignore=["all"],
+            )
             return parse_faq_rows(rows)
         except FaqSourceValidationError:
             raise
@@ -96,11 +112,13 @@ class JsonFaqSource:
 
     async def load(self) -> FaqSourceResult:
         try:
-            # Local fixtures are small test/development inputs; Google I/O remains offloaded above.
+            # Fixtures are bounded local inputs; Google I/O remains offloaded above.
             content = self._path.read_text(encoding="utf-8")
             rows = json.loads(content)
         except Exception as exc:
             raise FaqSourceError("Unable to read the local FAQ fixture") from exc
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise FaqSourceValidationError("FAQ fixture must be a JSON array of objects")
+            raise FaqSourceValidationError(
+                "FAQ fixture must be a JSON array of objects"
+            )
         return parse_faq_rows(rows)

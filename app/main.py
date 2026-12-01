@@ -4,6 +4,8 @@ from urllib.parse import unquote, urlsplit
 
 from fastapi import FastAPI
 
+from app.admin import build_admin_router
+from app.admin.unanswered import FaqOutcomePersistence, UnansweredQuestionRepository
 from app.agent.checkpoint import checkpoint_is_ready, open_checkpoint_saver
 from app.agent.service import build_agent_service
 from app.api.health import router as health_router
@@ -30,6 +32,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app_settings.telegram_bot_token,
             app_settings.openai_api_key,
             app_settings.thread_id_hmac_secret,
+            app_settings.admin_password,
+            app_settings.admin_csrf_secret,
             database_password,
             unquote(database_password) if database_password else None,
         ),
@@ -47,8 +51,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.checkpoint_required = app_settings.telegram_enabled
         checkpoint_stack = AsyncExitStack()
         try:
+            app.state.faq_outcome_observer = FaqOutcomePersistence(
+                UnansweredQuestionRepository(app.state.db_engine)
+            )
             if app_settings.faq_enabled:
-                app.state.faq_runtime = build_faq_runtime(app_settings)
+                app.state.faq_runtime = build_faq_runtime(
+                    app_settings, app.state.faq_outcome_observer
+                )
             if app_settings.google_calendar_enabled:
                 calendar_adapter = GoogleCalendarAdapter(
                     app_settings.google_credentials_path or "",
@@ -109,6 +118,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     app.state.faq_runtime.assistant if app.state.faq_runtime else None,
                     app.state.checkpointer,
                     order_dialog=order_dialog,
+                    faq_outcome_observer=app.state.faq_outcome_observer,
                 )
                 telegram_application = build_telegram_application(
                     app_settings.telegram_bot_token or "",
@@ -135,6 +145,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application = FastAPI(title="Restaurant AI Agent", lifespan=lifespan)
     application.include_router(health_router)
+    if app_settings.admin_enabled:
+        application.include_router(build_admin_router(app_settings))
     return application
 
 

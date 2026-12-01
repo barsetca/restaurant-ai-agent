@@ -7,7 +7,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agent.graph import ORDER_PLACEHOLDER_MESSAGE, build_agent_graph
 from app.agent.service import AgentService, MissingConversationIdError
-from app.rag.answer_service import FALLBACK_MESSAGE
+from app.rag.answer_service import FALLBACK_MESSAGE, TECHNICAL_FALLBACK_MESSAGE
 
 
 def _config(thread_id: str) -> dict[str, dict[str, str]]:
@@ -65,11 +65,12 @@ async def test_current_faq_error_never_returns_previous_response() -> None:
         == "Старый успешный ответ"
     )
     assert (
-        await service.handle_message("Новый вопрос", "thread-error") == FALLBACK_MESSAGE
+        await service.handle_message("Новый вопрос", "thread-error")
+        == TECHNICAL_FALLBACK_MESSAGE
     )
 
     state = await graph.aget_state(_config("thread-error"))
-    assert state.values["response"] == FALLBACK_MESSAGE
+    assert state.values["response"] == TECHNICAL_FALLBACK_MESSAGE
     assert state.values["error_code"] == "faq_error"
     assert state.values["turn_count"] == 2
 
@@ -115,7 +116,10 @@ async def test_order_and_unknown_routes_remain_unchanged_with_checkpointer() -> 
     assert await service.handle_message("Хочу заказать пиццу", "thread-order") == (
         ORDER_PLACEHOLDER_MESSAGE
     )
-    assert await service.handle_message("!!!", "thread-unknown") == FALLBACK_MESSAGE
+    assert await service.handle_message("!!!", "thread-unknown") == (
+        "Я виртуальный помощник ресторана. Могу ответить на вопросы о нашем "
+        "ресторане, меню, доставке и помочь оформить заказ."
+    )
     assistant.answer.assert_not_awaited()
 
 

@@ -113,3 +113,65 @@ def test_llm_debug_response_json_is_dev_only_and_disabled_by_default() -> None:
         llm_debug_response_json=True,
     )
     assert production.llm_debug_response_json_enabled is False
+# M7 admin remains disabled unless all independent credentials are explicit.
+def test_admin_disabled_by_default_and_enabled_configuration_is_strict() -> None:
+    assert Settings(_env_file=None).admin_enabled is False
+    with pytest.raises(ValueError, match="ADMIN_ENABLED"):
+        Settings(_env_file=None, admin_enabled=True)
+    with pytest.raises(ValueError, match="ADMIN_PASSWORD"):
+        Settings(
+            _env_file=None,
+            admin_enabled=True,
+            admin_username="admin",
+            admin_password="short",
+            admin_csrf_secret="x" * 32,
+        )
+    settings = Settings(
+        _env_file=None,
+        admin_enabled=True,
+        admin_username="admin",
+        admin_password="synthetic-password",
+        admin_csrf_secret="x" * 32,
+    )
+    rendered = repr(settings)
+    assert "synthetic-password" not in rendered
+    assert "x" * 32 not in rendered
+
+
+def test_admin_validation_error_does_not_render_secret_inputs() -> None:
+    password = "synthetic-password"
+    csrf_secret = "synthetic-csrf-secret-at-least-32-characters"
+    with pytest.raises(ValidationError) as captured:
+        Settings(
+            _env_file=None,
+            admin_enabled=True,
+            admin_username="invalid username",
+            admin_password=password,
+            admin_csrf_secret=csrf_secret,
+        )
+    rendered = str(captured.value)
+    assert password not in rendered
+    assert csrf_secret not in rendered
+
+
+def test_admin_password_requires_printable_ascii_when_enabled() -> None:
+    settings = Settings(
+        _env_file=None,
+        admin_enabled=True,
+        admin_username="admin",
+        admin_password="Safe!Ascii#12",
+        admin_csrf_secret="x" * 32,
+    )
+    assert settings.admin_password == "Safe!Ascii#12"
+
+    for password in ("пароль-длиннее", "ascii\tpassword"):
+        with pytest.raises(ValidationError) as captured:
+            Settings(
+                _env_file=None,
+                admin_enabled=True,
+                admin_username="admin",
+                admin_password=password,
+                admin_csrf_secret="x" * 32,
+            )
+        assert "printable ASCII" in str(captured.value)
+        assert password not in str(captured.value)

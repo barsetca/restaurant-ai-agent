@@ -1,4 +1,5 @@
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -8,6 +9,7 @@ from app.rag.sheets_source import (
     JsonFaqSource,
     parse_faq_rows,
 )
+from app.synchronization.sources import TimeoutHTTPClient
 
 
 def _row(**overrides):
@@ -100,3 +102,25 @@ def test_google_source_uses_read_only_scope_and_expected_headers(monkeypatch) ->
         "updated_at",
         "active",
     ]
+
+
+def test_google_faq_source_uses_read_only_scope_and_bounded_http_client(monkeypatch):
+    captured = {}
+    worksheet = Mock()
+    worksheet.get_all_records.return_value = []
+    client = Mock()
+    client.open_by_key.return_value.worksheet.return_value = worksheet
+
+    def service_account(**kwargs):
+        captured.update(kwargs)
+        return client
+
+    monkeypatch.setattr(
+        "app.rag.sheets_source.gspread.service_account", service_account
+    )
+    source = GoogleSheetsFaqSource("sheet", "credentials.json")
+    source._load_sync()
+    assert captured["scopes"] == [
+        "https://www.googleapis.com/auth/spreadsheets.readonly"
+    ]
+    assert captured["http_client"] is TimeoutHTTPClient

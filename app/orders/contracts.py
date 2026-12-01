@@ -1,3 +1,4 @@
+from datetime import date, datetime, time
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -9,6 +10,7 @@ OrderAction = Literal[
     "start",
     "new_order",
     "faq",
+    "delivery_info",
     "browse_menu",
     "search_menu",
     "dish_info",
@@ -104,6 +106,7 @@ ExpectedInput = Literal[
 
 LlmAction = Literal[
     "faq",
+    "delivery_info",
     "browse_menu",
     "search_menu",
     "dish_info",
@@ -128,6 +131,25 @@ DishInfoMode = Literal[
     "availability",
     "ingredient_presence",
 ]
+DeliveryInfoTopic = Literal[
+    "fee",
+    "schedule",
+    "weekday_schedule",
+    "minimum_lead_time",
+    "booking_horizon",
+    "available_slots",
+    "nearest_slot",
+    "slot_availability",
+]
+DeliveryWeekday = Literal[
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+]
 
 CartMutationAction = Literal["add", "set_quantity", "decrement", "remove"]
 MAX_ACTION_OPERATIONS = 8
@@ -144,6 +166,13 @@ UnsupportedReason = Literal[
     "not_supported",
     "insufficient_context",
     "unsafe_input",
+    "restaurant_information_request",
+]
+InformationDomain = Literal[
+    "restaurant_information",
+    "restaurant_action",
+    "outside_domain",
+    "uncertain",
 ]
 OrderValidationRule = Literal["quantity_out_of_range"]
 ActionValidationRule = Literal[
@@ -221,6 +250,7 @@ class ProposedItem(OrderContract):
 
 class OrderIntentProposal(OrderContract):
     action: OrderAction
+    information_domain: InformationDomain = "uncertain"
     items: list[ProposedItem] = Field(default_factory=list, max_length=MAX_CART_LINES)
     query: str | None = Field(default=None, max_length=200)
     category: str | None = Field(default=None, max_length=120)
@@ -229,6 +259,18 @@ class OrderIntentProposal(OrderContract):
     clarification: str | None = Field(default=None, max_length=300)
     dish_info_mode: DishInfoMode = "full"
     ingredient_query: str | None = Field(default=None, max_length=100)
+    delivery_info_topic: DeliveryInfoTopic | None = None
+    delivery_weekday: DeliveryWeekday | None = None
+    delivery_date: date | None = None
+    delivery_time: time | None = None
+
+    @field_validator("delivery_time")
+    @classmethod
+    def normalize_local_delivery_time(cls, value: time | None) -> time | None:
+        # This field denotes wall-clock time in restaurant timezone, not an instant.
+        # A model may serialize an unnecessary Madrid offset; retaining that offset
+        # would make identical local times compare differently without a date.
+        return value.replace(tzinfo=None) if value is not None else None
 
     @model_validator(mode="after")
     def validate_action_payload(self) -> "OrderIntentProposal":
@@ -243,6 +285,34 @@ class OrderIntentProposal(OrderContract):
             raise ValueError("ingredient_presence requires ingredient_query")
         if self.dish_info_mode != "ingredient_presence" and self.ingredient_query:
             raise ValueError("ingredient_query requires ingredient_presence mode")
+        if self.action == "delivery_info" and self.delivery_info_topic is None:
+            raise ValueError("delivery_info requires delivery_info_topic")
+        if self.action != "delivery_info" and (
+            self.delivery_info_topic is not None or self.delivery_weekday is not None
+        ):
+            raise ValueError("delivery information fields require delivery_info action")
+        if (
+            self.delivery_info_topic == "weekday_schedule"
+            and self.delivery_weekday is None
+        ):
+            raise ValueError("weekday_schedule requires delivery_weekday")
+        if self.delivery_weekday is not None and self.delivery_info_topic not in {
+            "weekday_schedule",
+            "available_slots",
+            "slot_availability",
+        }:
+            raise ValueError("delivery_weekday is not valid for this delivery topic")
+        if self.delivery_date is not None and self.delivery_info_topic not in {
+            "available_slots", "slot_availability"
+        }:
+            raise ValueError("delivery_date requires a date-aware delivery topic")
+        if self.delivery_time is not None and self.delivery_info_topic != "slot_availability":
+            raise ValueError("delivery_time requires slot_availability")
+        if self.delivery_info_topic == "slot_availability" and (
+            self.delivery_time is None
+            or (self.delivery_date is None and self.delivery_weekday is None)
+        ):
+            raise ValueError("slot_availability requires a day and time")
         return self
 
 
@@ -308,6 +378,7 @@ class OrderContext(OrderContract):
     )
     has_confirmed_snapshot: bool
     confirmed_snapshot_count: int = Field(ge=0, le=5)
+    current_local_datetime: datetime | None = None
 
 
 class ActionOutcome(OrderContract):
@@ -319,6 +390,18 @@ class ActionOutcome(OrderContract):
     dietary_tags: list[str] = Field(default_factory=list, max_length=MAX_DIETARY_TAGS)
     dish_info_mode: DishInfoMode = "full"
     ingredient_query: str | None = Field(default=None, max_length=100)
+    delivery_info_topic: DeliveryInfoTopic | None = None
+    delivery_weekday: DeliveryWeekday | None = None
+    delivery_date: date | None = None
+    delivery_time: time | None = None
+    # Typed compatibility outcomes are used by deterministic callers and tests.
+    # The OpenAI transport DTO remains fail-closed with ``uncertain`` by default.
+    information_domain: InformationDomain = "restaurant_information"
+
+    @field_validator("delivery_time")
+    @classmethod
+    def normalize_local_delivery_time(cls, value: time | None) -> time | None:
+        return value.replace(tzinfo=None) if value is not None else None
 
     @field_validator("query", "category")
     @classmethod
@@ -358,6 +441,34 @@ class ActionOutcome(OrderContract):
             raise ValueError("ingredient_presence requires ingredient_query")
         if self.dish_info_mode != "ingredient_presence" and self.ingredient_query:
             raise ValueError("ingredient_query requires ingredient_presence mode")
+        if self.action == "delivery_info" and self.delivery_info_topic is None:
+            raise ValueError("delivery_info requires delivery_info_topic")
+        if self.action != "delivery_info" and (
+            self.delivery_info_topic is not None or self.delivery_weekday is not None
+        ):
+            raise ValueError("delivery information fields require delivery_info action")
+        if (
+            self.delivery_info_topic == "weekday_schedule"
+            and self.delivery_weekday is None
+        ):
+            raise ValueError("weekday_schedule requires delivery_weekday")
+        if self.delivery_weekday is not None and self.delivery_info_topic not in {
+            "weekday_schedule",
+            "available_slots",
+            "slot_availability",
+        }:
+            raise ValueError("delivery_weekday is not valid for this delivery topic")
+        if self.delivery_date is not None and self.delivery_info_topic not in {
+            "available_slots", "slot_availability"
+        }:
+            raise ValueError("delivery_date requires a date-aware delivery topic")
+        if self.delivery_time is not None and self.delivery_info_topic != "slot_availability":
+            raise ValueError("delivery_time requires slot_availability")
+        if self.delivery_info_topic == "slot_availability" and (
+            self.delivery_time is None
+            or (self.delivery_date is None and self.delivery_weekday is None)
+        ):
+            raise ValueError("slot_availability requires a day and time")
         return self
 
 
@@ -365,6 +476,7 @@ class ClarifyOutcome(OrderContract):
     kind: Literal["clarify"] = "clarify"
     clarification_type: ClarificationKind
     question: str = Field(min_length=1, max_length=300)
+    information_domain: InformationDomain = "uncertain"
 
     @field_validator("question")
     @classmethod
@@ -378,6 +490,7 @@ class ClarifyOutcome(OrderContract):
 class UnsupportedOutcome(OrderContract):
     kind: Literal["unsupported"] = "unsupported"
     reason: UnsupportedReason
+    information_domain: InformationDomain = "uncertain"
 
 
 class ValidationOutcome(OrderContract):
@@ -388,6 +501,7 @@ class ValidationOutcome(OrderContract):
 class ActionsOutcome(OrderContract):
     kind: Literal["actions"] = "actions"
     operations: list[CartMutationOperation]
+    information_domain: InformationDomain = "restaurant_action"
 
     @model_validator(mode="after")
     def validate_operation_count(self) -> "ActionsOutcome":
@@ -410,6 +524,12 @@ ContextualOutcome = Annotated[
 
 class ContextualIntentResult(OrderContract):
     outcome: ContextualOutcome
+
+
+class InformationDomainResult(OrderContract):
+    """Bounded follow-up classification for only uncertain information routes."""
+
+    domain: InformationDomain
 
 
 class ApiProposedItem(OrderContract):
@@ -498,6 +618,32 @@ class ApiContextualIntentResult(OrderContract):
             "otherwise null."
         )
     )
+    delivery_info_topic: DeliveryInfoTopic | None = Field(
+        description="Typed current delivery fact for delivery_info; otherwise null."
+    )
+    delivery_weekday: DeliveryWeekday | None = Field(
+        description=(
+            "Requested weekday for weekday_schedule or available_slots; otherwise null."
+        )
+    )
+    delivery_date: date | None = Field(
+        description="ISO date for a concrete delivery availability request; otherwise null."
+    )
+    delivery_time: time | None = Field(
+        description="Local restaurant time for a concrete delivery availability request; otherwise null."
+    )
+    information_domain: InformationDomain = Field(
+        description=(
+            "Semantic domain of the whole request: restaurant_information only for "
+            "a question about this restaurant; restaurant_action for an order/menu "
+            "action; outside_domain for unrelated topics; uncertain only for genuine ambiguity."
+        )
+    )
+
+    @field_validator("delivery_time")
+    @classmethod
+    def normalize_local_delivery_time(cls, value: time | None) -> time | None:
+        return value.replace(tzinfo=None) if value is not None else None
 
     @model_validator(mode="before")
     @classmethod
@@ -507,6 +653,11 @@ class ApiContextualIntentResult(OrderContract):
         normalized = dict(value)
         normalized.setdefault("dish_info_mode", "full")
         normalized.setdefault("ingredient_query", None)
+        normalized.setdefault("delivery_info_topic", None)
+        normalized.setdefault("delivery_weekday", None)
+        normalized.setdefault("delivery_date", None)
+        normalized.setdefault("delivery_time", None)
+        normalized.setdefault("information_domain", "uncertain")
         return normalized
 
 

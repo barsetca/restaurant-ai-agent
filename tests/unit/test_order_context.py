@@ -101,6 +101,7 @@ def api_action(
     query: str | None = None,
     category: str | None = None,
     dietary_tags: list[str] | None = None,
+    information_domain: str = "uncertain",
 ) -> ApiContextualIntentResult:
     return ApiContextualIntentResult(
         kind="action",
@@ -119,6 +120,7 @@ def api_action(
         clarification_type=None,
         question=None,
         reason=None,
+        information_domain=information_domain,
     )
 
 
@@ -322,9 +324,12 @@ def test_api_response_is_validated_by_existing_domain_contracts() -> None:
             clarification_type=None,
             question=None,
             reason=None,
+            information_domain="restaurant_action",
         )
     )
-    assert action == ActionOutcome(action="view_cart")
+    assert action == ActionOutcome(
+        action="view_cart", information_domain="restaurant_action"
+    )
 
     add = api_result_to_outcome(
         ApiContextualIntentResult(
@@ -344,6 +349,7 @@ def test_api_response_is_validated_by_existing_domain_contracts() -> None:
             clarification_type=None,
             question=None,
             reason=None,
+            information_domain="restaurant_action",
         )
     )
     assert add == ActionOutcome(
@@ -355,6 +361,7 @@ def test_api_response_is_validated_by_existing_domain_contracts() -> None:
                 "quantity": 2,
             }
         ],
+        information_domain="restaurant_action",
     )
 
     clarification = api_result_to_outcome(
@@ -391,6 +398,7 @@ def test_api_response_is_validated_by_existing_domain_contracts() -> None:
             clarification_type=None,
             question=None,
             reason=None,
+            information_domain="restaurant_action",
         )
     )
     assert quantity_error == ValidationOutcome(validation_rule="quantity_out_of_range")
@@ -727,6 +735,7 @@ def test_search_menu_preserves_selectors_and_drops_unused_items() -> None:
         query="синтетический поиск",
         category="Синтетическая категория",
         dietary_tags=["синтетический тег"],
+        information_domain="restaurant_action",
     )
     outcome = api_result_to_outcome(result)
     assert outcome == ActionOutcome(
@@ -734,6 +743,7 @@ def test_search_menu_preserves_selectors_and_drops_unused_items() -> None:
         query="синтетический поиск",
         category="Синтетическая категория",
         dietary_tags=["синтетический тег"],
+        information_domain="restaurant_action",
     )
 
 

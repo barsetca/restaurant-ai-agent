@@ -148,8 +148,11 @@ class Settings:
         booking_horizon_days=7,
     )
 
+    def __init__(self):
+        self.fee = 350
+
     async def get_delivery_fee_minor(self):
-        return 350
+        return self.fee
 
     async def get_delivery_settings(self):
         return self.delivery
@@ -244,6 +247,130 @@ async def create_summary(graph, service, conversation_id, *, update_id: int = 10
         for row in markup.inline_keyboard
         for button in row
     }
+
+
+@pytest.mark.asyncio
+async def test_unavailable_return_to_summary_offers_editing_cart_and_real_catalog_callback(
+    monkeypatch,
+):
+    graph, service, application, _, context, conversation_id = runtime()
+    payloads = await create_summary(graph, service, conversation_id)
+
+    edit_update, edit_message = callback_update(payloads["Изменить"], update_id=201)
+    await dispatch_registered_callback(application, context, edit_update)
+    edit_payload = next(
+        button.callback_data
+        for row in edit_message.reply_text.await_args.kwargs[
+            "reply_markup"
+        ].inline_keyboard
+        for button in row
+        if button.text == "Корзина"
+    )
+    cart_edit_update, cart_edit_message = callback_update(edit_payload, update_id=202)
+    await dispatch_registered_callback(application, context, cart_edit_update)
+    return_payload = next(
+        button.callback_data
+        for row in cart_edit_message.reply_text.await_args.kwargs[
+            "reply_markup"
+        ].inline_keyboard
+        for button in row
+        if button.text == "Вернуться к итогу"
+    )
+
+    async def unavailable_calculation(self, items):
+        del self, items
+        from app.mcp.client import MenuMcpToolError
+
+        raise MenuMcpToolError("synthetic unavailable")
+
+    async def unavailable_inspection(self, items):
+        return CartInspection(
+            items=[
+                InspectedCartItem(
+                    dish_id=item.dish_id,
+                    name="Тирамису",
+                    quantity=item.quantity,
+                    unit_price_minor=700,
+                    line_total_minor=700 * item.quantity,
+                    available=False,
+                    missing=False,
+                )
+                for item in items
+            ],
+            available_subtotal_minor=0,
+            has_unavailable_items=True,
+        )
+
+    monkeypatch.setattr(Menu, "calculate_cart", unavailable_calculation)
+    monkeypatch.setattr(Menu, "inspect_cart", unavailable_inspection)
+    return_update, return_message = callback_update(return_payload, update_id=203)
+    await dispatch_registered_callback(application, context, return_update)
+
+    recovery_markup = return_message.reply_text.await_args_list[0].kwargs[
+        "reply_markup"
+    ]
+    labels = [button.text for row in recovery_markup.inline_keyboard for button in row]
+    assert labels == ["Вернуться к итогу", "Меню", "Корзина", "Отменить оформление"]
+    global_keyboard = return_message.reply_text.await_args_list[1].kwargs[
+        "reply_markup"
+    ]
+    assert global_keyboard.keyboard[0][1].text == "🛒 Корзина"
+    values = (
+        await graph.aget_state({"configurable": {"thread_id": conversation_id}})
+    ).values
+    assert values["order_stage"] == "editing_cart"
+    assert values["checkout_session_id"] is not None
+    assert values["summary_session_id"] is None
+    assert values["cart"] == [{"dish_id": str(_DISH_A), "quantity": 1}]
+
+    cart_payload = next(
+        button.callback_data
+        for row in recovery_markup.inline_keyboard
+        for button in row
+        if button.text == "Корзина"
+    )
+    catalog_update, _ = callback_update(cart_payload, update_id=204)
+    matched = await dispatch_registered_callback(application, context, catalog_update)
+    assert matched.callback.__name__ == "order_callback_handler"
+    values = (
+        await graph.aget_state({"configurable": {"thread_id": conversation_id}})
+    ).values
+    assert values["checkout_suspended"] is True
+    assert values["checkout_return_stage"] == "editing_cart"
+
+
+@pytest.mark.asyncio
+async def test_price_reconfirmation_warning_is_rendered_before_updated_summary():
+    original_price = Menu.dishes[_DISH_A].price_minor
+    try:
+        graph, service, application, bot, context, conversation_id = runtime()
+        buttons = await create_summary(graph, service, conversation_id)
+        Menu.dishes[_DISH_A].price_minor = original_price + 25
+        update, message = callback_update(buttons["Подтвердить"], update_id=101)
+        await dispatch_registered_callback(application, context, update)
+        rendered = message.reply_text.await_args.args[0]
+        assert rendered.startswith("<b>Данные изменились")
+        assert "Стоимость заказа изменилась" in rendered
+        assert "Проверьте заказ" in rendered
+        assert message.reply_text.await_args.kwargs["parse_mode"] == "HTML"
+    finally:
+        Menu.dishes[_DISH_A].price_minor = original_price
+
+
+@pytest.mark.asyncio
+async def test_delivery_fee_reconfirmation_warning_is_rendered_with_new_total():
+    settings = Settings()
+    graph, service, application, bot, context, conversation_id = runtime(
+        settings=settings
+    )
+    buttons = await create_summary(graph, service, conversation_id)
+    settings.fee = 375
+    update, message = callback_update(buttons["Подтвердить"], update_id=101)
+    await dispatch_registered_callback(application, context, update)
+    rendered = message.reply_text.await_args.args[0]
+    assert rendered.startswith("<b>Данные изменились")
+    assert "3,75 EUR" in rendered
+    assert message.reply_text.await_args.kwargs["parse_mode"] == "HTML"
 
 
 @pytest.mark.parametrize(
@@ -535,7 +662,7 @@ async def test_old_summary_does_not_restore_cancelled_checkout(cart, contacts, c
     update, message = callback_update(payloads["Подтвердить"], update_id=101)
     await dispatch_registered_callback(application, context, update)
     assert message.reply_text.await_args.args[0] == (
-        "Эта кнопка устарела. Используйте действия из последнего сообщения."
+        "Эта кнопка больше не актуальна. Чтобы продолжить, воспользуйтесь кнопкой «Меню»."
     ), case
     values = (await graph.aget_state(config)).values
     assert values["order_stage"] == "idle"
@@ -623,7 +750,7 @@ async def test_foreign_chat_and_malformed_summary_callbacks_are_not_authorized()
     )
     await dispatch_registered_callback(application, context, foreign_update)
     assert foreign_message.reply_text.await_args.args[0] == (
-        "Эта кнопка устарела. Используйте действия из последнего сообщения."
+        "Эта кнопка больше не актуальна. Чтобы продолжить, воспользуйтесь кнопкой «Меню»."
     )
     foreign_markup = foreign_message.reply_text.await_args.kwargs["reply_markup"]
     assert [button.text for button in foreign_markup.keyboard[0]] == [

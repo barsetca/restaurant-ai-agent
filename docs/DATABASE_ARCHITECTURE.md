@@ -2,6 +2,22 @@
 
 **Статус:** проектная модель для M1. Реальную миграционную схему проверять по `alembic/versions/`. PostgreSQL — runtime source of truth.
 
+## M7.2 unanswered-question invariants
+
+M7.2 переиспользует существующую `unanswered_questions` без migration; schema head
+остаётся `0004`. Только фактические FAQ fallback/unavailable/error outcomes создают
+UUIDv4 row со status `pending`. Сохраняется только нормализованный safe text либо
+fixed marker; исходный текст, Telegram/chat/thread identifiers, контакты, order
+context и transcript не сохраняются. Ошибка INSERT не меняет пользовательский
+fallback. Admin query read-only, newest-first и ограничен 100 rows. Это не workflow
+назначения/ответа оператором и не обещание полной anonymization произвольного free text.
+
+## M7.1 synchronization invariants
+
+Schema head остаётся `0004`; M7.1 не добавляет tables/columns/migrations. `Menu` authoritative ownership определяется существующим unique `menu_items.source_row_id` для всех текущих строк, включая `dev-menu-*`: присутствующая строка upsert-ится с сохранением `id`, отсутствующая получает `available=false`, physical delete запрещён. Поэтому `order_items.menu_item_id` и immutable price/name snapshots остаются валидными. `Settings` атомарно меняет только шесть delivery keys; остальные `restaurant_settings` сохраняются.
+
+Google/CSV snapshot загружается и валидируется до transaction. Menu и Settings используют отдельные transaction advisory locks и ordered `FOR UPDATE`; placement использует `SERIALIZABLE`, сначала Menu, затем Settings `FOR SHARE`. Sync не вводит обратного lock order и не меняет `orders`, `order_items` или `calendar_jobs`.
+
 ## Таблицы
 | Таблица | Основные поля | Ограничения / назначение |
 |---|---|---|

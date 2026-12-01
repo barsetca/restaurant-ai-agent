@@ -17,7 +17,7 @@ from app.agent.graph import (
 )
 from app.orders.dialog import OrderDialog
 from app.agent.state import AgentState
-from app.rag.answer_service import FALLBACK_MESSAGE
+from app.rag.answer_service import FALLBACK_MESSAGE, FaqOutcomeObserver
 
 logger = logging.getLogger(__name__)
 
@@ -473,14 +473,18 @@ def build_agent_service(
     checkpointer: BaseCheckpointSaver | None = None,
     *,
     order_dialog: OrderDialog | None = None,
+    faq_outcome_observer: FaqOutcomeObserver | None = None,
 ) -> AgentService:
+    graph_kwargs: dict[str, Any] = {"checkpointer": checkpointer}
+    if faq_outcome_observer is not None:
+        graph_kwargs["faq_outcome_observer"] = faq_outcome_observer
     graph = (
-        build_agent_graph(faq_assistant, checkpointer=checkpointer)
+        build_agent_graph(faq_assistant, **graph_kwargs)
         if order_dialog is None
         else build_agent_graph(
             faq_assistant,
-            checkpointer=checkpointer,
             order_dialog=order_dialog,
+            **graph_kwargs,
         )
     )
     return AgentService(

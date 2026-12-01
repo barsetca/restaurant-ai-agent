@@ -1,7 +1,8 @@
 import json
 import logging
 import re
-from typing import Protocol
+from typing import Literal, Protocol
+from uuid import uuid4
 
 from langchain_openai import ChatOpenAI
 
@@ -12,13 +13,52 @@ from app.rag.schemas import AnswerDecision, RetrievedFaq
 logger = logging.getLogger(__name__)
 
 FALLBACK_MESSAGE = (
-    "У меня пока нет достоверной информации по этому вопросу. "
-    "Могу предложить обратиться к оператору ресторана"
+    "У меня пока нет информации по этому вопросу. "
+    "Рекомендую уточнить его у сотрудника ресторана."
+)
+TECHNICAL_FALLBACK_MESSAGE = (
+    "Сейчас не удалось обработать ваш запрос. Пожалуйста, попробуйте немного позже."
 )
 
 
 class ContextAnswerer(Protocol):
     async def answer(self, question: str, context: list[RetrievedFaq]) -> AnswerDecision: ...
+
+
+FaqOutcome = Literal["answered", "clarification", "fallback", "unavailable", "error"]
+
+
+class FaqOutcomeObserver(Protocol):
+    async def observe(self, question: str, outcome: str, reason: str) -> str: ...
+
+
+async def emit_faq_outcome(
+    observer: FaqOutcomeObserver | None,
+    question: str,
+    outcome: FaqOutcome,
+    reason: str,
+) -> None:
+    persistence = "not_configured"
+    if observer is not None:
+        try:
+            persistence = await observer.observe(question, outcome, reason)
+        except Exception as exc:
+            persistence = "failed"
+            logger.error(
+                "FAQ outcome observer failed",
+                extra={"exception_type": type(exc).__name__},
+            )
+    logger.info(
+        "FAQ processing outcome",
+        extra={
+            "event_category": "faq_outcome",
+            "final_route": "faq",
+            "outcome": outcome,
+            "fallback_reason": reason,
+            "persistence_result": persistence,
+            "correlation_id": uuid4().hex,
+        },
+    )
 
 
 def build_context_json(context: list[RetrievedFaq], max_characters: int) -> str:
@@ -77,30 +117,58 @@ class LangChainOpenAIAnswerer:
 
 
 class FaqAssistant:
-    def __init__(self, retrieval: FaqRetrievalService, answerer: ContextAnswerer) -> None:
+    def __init__(
+        self,
+        retrieval: FaqRetrievalService,
+        answerer: ContextAnswerer,
+        observer: FaqOutcomeObserver | None = None,
+    ) -> None:
         self._retrieval = retrieval
         self._answerer = answerer
+        self._observer = observer
 
     async def answer(self, question: str) -> str:
         if not question.strip() or len(question) > 2000:
+            await emit_faq_outcome(
+                self._observer, question, "fallback", "invalid_question"
+            )
             return FALLBACK_MESSAGE
         try:
             context = await self._retrieval.retrieve(question)
-            if not context or has_direct_conflict(context):
+            if not context:
+                await emit_faq_outcome(
+                    self._observer, question, "fallback", "no_context"
+                )
+                return FALLBACK_MESSAGE
+            if has_direct_conflict(context):
+                await emit_faq_outcome(
+                    self._observer, question, "fallback", "source_conflict"
+                )
                 return FALLBACK_MESSAGE
             decision = await self._answerer.answer(question, context)
             if decision.conflicting:
+                await emit_faq_outcome(
+                    self._observer, question, "fallback", "model_conflict"
+                )
                 return FALLBACK_MESSAGE
             if (
                 not decision.supported
                 and decision.clarification_needed
                 and decision.clarification.strip()
             ):
+                await emit_faq_outcome(
+                    self._observer, question, "clarification", "clarification_needed"
+                )
                 return decision.clarification.strip()
             if not decision.supported or not decision.answer.strip():
+                await emit_faq_outcome(
+                    self._observer, question, "fallback", "unsupported"
+                )
                 return FALLBACK_MESSAGE
+            await emit_faq_outcome(self._observer, question, "answered", "supported")
             return decision.answer.strip()
         except Exception:
             # Never log the raw user question or external credentials.
             logger.error("FAQ request failed")
+            await emit_faq_outcome(self._observer, question, "error", "request_error")
             return FALLBACK_MESSAGE
