@@ -1,126 +1,256 @@
-# Архитектура базы данных
+# Архитектура базы данных Restaurant AI Agent
 
-**Статус:** проектная модель для M1. Реальную миграционную схему проверять по `alembic/versions/`. PostgreSQL — runtime source of truth.
+Документ описывает модель хранения данных завершённого учебного MVP. Общая архитектура приложения представлена в [ARCHITECTURE.md](ARCHITECTURE.md). Физическая схема определяется миграциями `alembic/versions/` и моделями `app/db/models.py`; актуальная ревизия Alembic — `0004`.
 
-## M7.2 unanswered-question invariants
+## 1. Организация хранения данных
 
-M7.2 переиспользует существующую `unanswered_questions` без migration; schema head
-остаётся `0004`. Только фактические FAQ fallback/unavailable/error outcomes создают
-UUIDv4 row со status `pending`. Сохраняется только нормализованный safe text либо
-fixed marker; исходный текст, Telegram/chat/thread identifiers, контакты, order
-context и transcript не сохраняются. Ошибка INSERT не меняет пользовательский
-fallback. Admin query read-only, newest-first и ограничен 100 rows. Это не workflow
-назначения/ответа оператором и не обещание полной anonymization произвольного free text.
+| Компонент | Ответственность |
+|---|---|
+| PostgreSQL | Актуальное меню, настройки доставки, подтверждённые заказы, позиции заказов, задания Calendar, неотвеченные вопросы |
+| LangGraph Checkpointer | Состояние диалога, черновик корзины и оформления, восстановление после перезапуска; хранение в той же PostgreSQL |
+| Google Sheets | Редактируемый источник FAQ, меню и настроек |
+| Qdrant | Векторный индекс FAQ, embeddings, хеши содержимого и метаданные синхронизации |
+| Google Calendar | Представление оформленных заказов в календаре; не источник истины о заказах |
 
-## M7.1 synchronization invariants
+```mermaid
+flowchart TD
+    GS[Google Sheets] --> SY[Сервисы синхронизации]
+    SY -->|FAQ| Q[(Qdrant)]
+    SY -->|Menu и Settings| P[(PostgreSQL)]
+    U[Telegram / LangGraph] --> R[FAQ RAG]
+    R --> Q
+    U --> CP[AsyncPostgresSaver]
+    CP --> P
+    U --> MCP[MCP: только чтение]
+    MCP --> P
+    U --> O[Сервис оформления заказа]
+    O --> P
+    P --> W[Calendar worker]
+    W --> GC[Google Calendar]
+    W -->|Результат обработки| P
+```
 
-Schema head остаётся `0004`; M7.1 не добавляет tables/columns/migrations. `Menu` authoritative ownership определяется существующим unique `menu_items.source_row_id` для всех текущих строк, включая `dev-menu-*`: присутствующая строка upsert-ится с сохранением `id`, отсутствующая получает `available=false`, physical delete запрещён. Поэтому `order_items.menu_item_id` и immutable price/name snapshots остаются валидными. `Settings` атомарно меняет только шесть delivery keys; остальные `restaurant_settings` сохраняются.
+Рабочие операции с меню и доставкой не зависят от прямого чтения Google Sheets. PostgreSQL является источником истины для бизнес-данных во время работы приложения.
 
-Google/CSV snapshot загружается и валидируется до transaction. Menu и Settings используют отдельные transaction advisory locks и ordered `FOR UPDATE`; placement использует `SERIALIZABLE`, сначала Menu, затем Settings `FOR SHARE`. Sync не вводит обратного lock order и не меняет `orders`, `order_items` или `calendar_jobs`.
+## 2. Реляционная модель
 
-## Таблицы
-| Таблица | Основные поля | Ограничения / назначение |
+Приложение использует восемь собственных таблиц. Ниже приведена ER-диаграмма с основными полями; служебная схема LangGraph описана отдельно. Независимые таблицы намеренно не соединены вымышленными внешними ключами.
+
+```mermaid
+erDiagram
+    orders ||--o{ order_items : contains
+    menu_items ||--o{ order_items : referenced_by
+    orders ||--o| calendar_jobs : schedules
+    menu_items {
+        uuid id PK
+        varchar source_row_id UK
+        varchar name
+        text description
+        text_array ingredients
+        text_array allergens
+        text_array dietary_tags
+        varchar category
+        integer price_minor
+        varchar currency
+        boolean available
+        varchar image_path
+    }
+    restaurant_settings {
+        varchar key PK
+        text value
+        timestamptz updated_at
+    }
+    orders {
+        uuid id PK
+        bigint telegram_user_id
+        varchar customer_name
+        varchar phone
+        text address
+        timestamptz requested_at
+        integer subtotal_minor
+        integer delivery_fee_minor
+        integer total_minor
+        varchar currency
+        varchar status
+        varchar confirmation_key UK
+        varchar calendar_event_id
+    }
+    order_items {
+        uuid id PK
+        uuid order_id FK
+        uuid menu_item_id FK
+        integer quantity
+        integer unit_price_minor
+        integer line_total_minor
+        varchar name_snapshot
+    }
+    calendar_jobs {
+        uuid id PK
+        uuid order_id FK, UK
+        integer attempt_count
+        varchar status
+        timestamptz next_attempt_at
+        text last_error
+    }
+    unanswered_questions {
+        uuid id PK
+        text sanitized_question
+        timestamptz created_at
+        varchar escalation_status
+    }
+    conversation_state {
+        varchar thread_id PK
+        bigint user_id
+        timestamptz updated_at
+    }
+    faq_sync {
+        varchar source_row_id PK
+        varchar content_hash
+        timestamptz indexed_at
+    }
+```
+
+Обозначения: PK — первичный ключ, FK — внешний ключ, UK — уникальное ограничение. Для каждого сохранённого приложением заказа создаётся ровно одно задание Calendar; на уровне внешнего ключа обеспечивается не более одного задания на заказ.
+
+| Таблица | Назначение и ограничения |
+|---|---|
+| `menu_items` | Каталог блюд; уникальный `source_row_id`, неотрицательная цена |
+| `restaurant_settings` | Настройки в формате ключ–значение; типы проверяются приложением |
+| `orders` | Заказ, контакты, время доставки, суммы, статус и уникальный ключ подтверждения |
+| `order_items` | Позиции заказа; FK на заказ и блюдо, положительное количество, неотрицательные цены и суммы |
+| `calendar_jobs` | Задания фоновой интеграции; уникальный FK на заказ, неотрицательный счётчик попыток |
+| `unanswered_questions` | Безопасное представление вопросов, на которые FAQ не смог ответить |
+| `conversation_state` | Таблица метаданных приложения; не является хранилищем состояния LangGraph |
+| `faq_sync` | Зарезервирована для метаданных синхронизации; текущий FAQ sync не использует её как второй источник состояния индекса |
+
+### Индексы и целостность
+
+Помимо индексов первичных и уникальных ключей, модели предусматривают индексы `orders.telegram_user_id`, `orders.status`, `order_items.order_id`, `order_items.menu_item_id`, `conversation_state.user_id`, `unanswered_questions.created_at` и составной индекс `calendar_jobs(status, next_attempt_at)`.
+
+## 3. Меню и денежные расчёты
+
+Ингредиенты, аллергены и диетические теги хранятся как `TEXT[] NOT NULL`. Для одного ресторана отдельные справочники и связи many-to-many не требуются. Пустой массив диетических тегов означает отсутствие подтверждённых тегов, а не пригодность блюда для конкретной диеты. Теги импортируются явно, а не выводятся из отсутствия ингредиентов или аллергенов.
+
+`image_path` — необязательный относительный путь к изображению; бинарные данные в БД не хранятся. Путь проверяется приложением перед чтением файла.
+
+Все денежные значения представлены целыми числами в минимальных единицах EUR (центах). Например, `350` соответствует 3,50 EUR. Расчёт выполняется сервером, а не LLM. MCP использует `SET TRANSACTION READ ONLY`; `calculate_cart` читает актуальные позиции одним запросом и рассчитывает суммы без записи в БД.
+
+После оформления название и цена блюда сохраняются в `order_items.name_snapshot` и `unit_price_minor`. Последующее изменение меню не изменяет историю заказа. Удалённые из источника блюда деактивируются (`available=false`), а не удаляются физически.
+
+## 4. Настройки доставки
+
+`restaurant_settings.value` хранится как текст; `OrderSettingsRepository` читает и проверяет значения в транзакции только для чтения. Отсутствующие или некорректные обязательные настройки блокируют соответствующий расчёт и подтверждение заказа.
+
+| Ключ | Формат и назначение | Пример |
 |---|---|---|
-| `menu_items` | `id`, `source_row_id`, `name`, `description`, `ingredients`, `allergens`, `dietary_tags`, `category`, `price_minor`, `currency`, `available`, `image_path` | Уникальный `source_row_id`, `price_minor >= 0`; optional relative media reference без binary/URL/absolute path |
-| `restaurant_settings` | `key`, `value`, `updated_at` | `key` PK; проверка типов на уровне sync service |
-| `orders` | `id`, `telegram_user_id`, `customer_name`, `phone`, `address`, `requested_at`, `subtotal_minor`, `delivery_fee_minor`, `total_minor`, `currency`, `status`, `confirmation_key`, `calendar_event_id` | Уникальный `confirmation_key`; снимок суммы |
-| `order_items` | `id`, `order_id`, `menu_item_id`, `quantity`, `unit_price_minor`, `line_total_minor`, `name_snapshot` | FK на заказ/блюдо, `quantity > 0`; снимок цены и названия |
-| `conversation_state` | `thread_id`, `user_id`, `updated_at` | Только application metadata M1; не используется как LangGraph checkpoint |
-| `faq_sync` | `source_row_id`, `content_hash`, `indexed_at` | Контроль версии FAQ в Qdrant |
-| `unanswered_questions` | `id`, `sanitized_question`, `created_at`, `escalation_status` | Только обезличенный текст |
-| `calendar_jobs` | `id`, `order_id`, `attempt_count`, `status`, `next_attempt_at`, `last_error` | FK на заказ; unique `order_id`, ровно одна job на durable order; retry M6.2 обновляет эту строку |
+| `restaurant_timezone` | Часовой пояс IANA | `Europe/Madrid` |
+| `delivery_schedule` | JSON с семью английскими ключами дней недели и массивами интервалов | `"monday": [["12:00", "16:00"], ["18:00", "22:00"]]` (фрагмент) |
+| `delivery_slot_step_minutes` | Целое число, шаг интервалов | `30` |
+| `delivery_min_lead_minutes` | Целое число, минимальное время до доставки | `60` |
+| `delivery_booking_horizon_days` | Целое число, горизонт выбора даты | `7` |
+| `delivery_fee_minor` | Неотрицательное целое число, стоимость доставки в центах | `350` |
 
-## Связи
-`orders 1:N order_items`; `menu_items 1:N order_items`; `orders 1:1 calendar_jobs` через unique FK `calendar_jobs.order_id`. Внешние ключи и индексы обязательны.
+Примеры демонстрационные, не неизменяемые значения приложения. Интервалы не пересекаются, конечная граница исключается. Допускается несколько интервалов в день. Время доставки проверяется с учётом часового пояса, расписания и текущих настроек.
 
-## Деньги и подтверждение
-EUR; integer minor units. Сумма позиций, доставка и общий итог вычисляются сервером. При изменении цен/доставки до подтверждения нужен новый показ итоговой суммы и новое подтверждение. После подтверждения snapshots не переписываются. `confirmation_key` обеспечивает идемпотентность заказа; для Calendar нужна отдельная защита от дублей.
+## 5. Транзакционное оформление заказа
 
-## Источники и синхронизация
-- Google Sheets `Menu`: id, название, описание, ингредиенты, аллергены, dietary tags, категория, цена, доступность. Реализация sync dietary tags остается M7; валидировать вход, не допускать частичного применения ошибочного набора.
-- В M5.2-A4 runtime settings существуют только в PostgreSQL. Google Sheets `Settings` — будущий M7 editing/sync surface и сейчас не читается.
-- Google Sheets `FAQ`: id, category, question, answer, updated_at, active; Qdrant хранит embeddings, `content_hash` и metadata. Таблица `faq_sync` зарезервирована для будущего audit/job metadata и в M2 не используется как второй источник текущего sync state (ADR-009).
-- Не удалять блюда, уже упомянутые в заказах, при удалении строки Sheets; использовать безопасную деактивацию.
+До явного подтверждения корзина, контакты и расчёт находятся в checkpoint, а не в таблицах заказов. При подтверждении сервис оформления:
 
-## Миграции и тесты
-Alembic; миграции запускаются отдельной командой; проверять clean database и повторный upgrade. Тесты — на отдельной БД, без реальных контактов. Не выполнять destructive операции на рабочей БД.
+1. Использует стабильный `confirmation_key`, сохранённый до первой попытки записи.
+2. В одной транзакции `SERIALIZABLE` блокирует проверяемые строки меню, затем настроек через `FOR SHARE`.
+3. Повторно проверяет контакты, наличие блюд, цены, доставку и выбранное время. При изменении условий требуется новый расчёт и подтверждение.
+4. Атомарно создаёт `orders`, `order_items` и `calendar_jobs`. Начальные статусы — `calendar_pending` и `pending` соответственно.
+5. После commit сохраняет ссылку на заказ и ключ подтверждения в checkpoint и очищает текущий черновик.
 
-## Development menu seed
+Уникальный `orders.confirmation_key` предотвращает повторное создание заказа, а уникальный `calendar_jobs.order_id` — повторное создание задания.
 
-`python -m scripts.seed_menu` — явная DEV-only operator command, не migration и не startup hook. Набор владеет только 15 парами stable UUID5 / `source_row_id` с namespace `dev-menu-*`. Перед upsert команда под transaction advisory lock проверяет отсутствие конфликтующих UUID/source pairs; конфликт откатывает всю transaction. Повторный запуск обновляет только эти пары до declarative seed state, не создаёт дубликаты, не удаляет другие menu rows и не выводит DSN/credentials. Working development DB `restaurant` содержит этот набор; production data mechanism и Google Sheets Menu sync остаются M7.
+Бизнес-транзакция и запись LangGraph checkpoint являются разными транзакциями. Если результат commit неизвестен, сохраняются исходный ключ, неизменяемый снимок и признак `placement_reconciliation_pending`. До разрешения неопределённости нельзя изменить или начать новое оформление. Повторная попытка сначала сверяет владельца и сохранённый снимок, а не создаёт заказ с новым ключом.
 
-## LangGraph checkpoint schema — M3.2
+## 6. Надёжная интеграция с Google Calendar
 
-Official `langgraph-checkpoint-postgres==3.2.1` управляет четырьмя служебными таблицами в той же PostgreSQL database:
+Фоновый обработчик использует `calendar_jobs` как долговечную очередь заданий в PostgreSQL. Отдельный брокер сообщений не требуется.
 
-- `checkpoint_migrations` — версии official saver migrations;
-- `checkpoints` — checkpoint metadata/state по составному PK (`thread_id`, `checkpoint_ns`, `checkpoint_id`);
-- `checkpoint_blobs` — сериализованные channel values;
-- `checkpoint_writes` — промежуточные writes/tasks.
+- Короткая транзакция выбирает готовое к обработке задание `pending`, переводит его в `processing` и увеличивает `attempt_count`.
+- Вызов Google API выполняется после завершения транзакции, без удержания блокировок БД. Событие формируется из сохранённого снимка заказа.
+- При успехе одной транзакцией записываются `calendar_event_id`, статус заказа `placed` и статус задания `succeeded`.
+- Временная ошибка возвращает задание в `pending` с новым `next_attempt_at`. Обычные ошибки API ограничены пятью попытками; постоянная ошибка или исчерпание попыток переводит задание в `failed`.
+- После перезапуска незавершённые `processing` возвращаются в очередь. Восстановление прерванной обработки или финальной записи в БД может выходить за обычный лимит попыток, но использует то же задание и стабильный идентификатор события. Ручной повтор также переиспользует существующую строку.
 
-Эти таблицы не дублируют и не заменяют `conversation_state`. Их DDL принадлежит версии official saver и намеренно не отражается в SQLAlchemy ORM/Alembic metadata приложения. Одноразовая/повторная инициализация выполняется явно командой `python -m scripts.setup_checkpoints`, которая вызывает official async `setup()` под PostgreSQL advisory lock. Backend startup DDL не выполняет: при `TELEGRAM_ENABLED=true` отсутствие таблиц или недоступность saver приводит к startup failure/readiness 503, а не к in-memory fallback.
+Стабильный идентификатор события `ord<UUID hex>` и приватный маркер заказа позволяют сверять результат предыдущего вызова и предотвращать дубли при повторной обработке.
 
-Psycopg соединения saver используют `autocommit=True`, `prepare_threshold=0`, `row_factory=dict_row`; бизнес engine продолжает использовать SQLAlchemy/asyncpg. Integration tests требуют отдельный `TEST_CHECKPOINT_DATABASE_URL` с `test` в имени БД и удаляют только созданные ими synthetic thread rows.
+## 7. Синхронизация справочных данных
 
-## Реализация M1
-Начальная миграция `alembic/versions/0001_initial_schema.py` создает все восемь таблиц, PK/FK, уникальный `confirmation_key`, индексы и базовые CHECK-ограничения. `orders.delivery_fee_minor` имеет `NOT NULL` и CHECK `>= 0`. Миграция выполняется только отдельной командой, не при startup приложения.
+Синхронизация запускается явно через CLI или защищённую административную панель. Источник Google Sheets доступен приложению только для чтения; для Menu и Settings предусмотрены также CSV-источники для проверок.
 
-`ingredients` и `allergens` реализованы как PostgreSQL `TEXT[] NOT NULL`. Для M1 это нормализует список строк без неограниченной JSON-структуры, сохраняет порядок исходных значений и допускает штатные PostgreSQL array-операторы/индексы позднее. Отдельные справочники и связи many-to-many для текущего одноресторанного MVP избыточны; формат элементов и нормализация входа остаются ответственностью будущего sync service.
+**Menu.** Полный набор данных загружается и валидируется до начала транзакции. Строки сопоставляются по уникальному `source_row_id`, существующие UUID сохраняются. Новые строки добавляются, изменённые обновляются, отсутствующие деактивируются. Ссылки исторических заказов остаются действительными.
 
-## Реализация M4
+**Settings.** В одной транзакции обновляются шесть ключей доставки; остальные настройки сохраняются. Menu и Settings используют отдельные транзакционные advisory locks и упорядоченные блокировки `FOR UPDATE`. Порядок блокировок согласован с оформлением заказа; приложение не использует частично применённый набор данных.
 
-Миграция `0002_add_menu_item_dietary_tags.py` отдельно от M1 добавляет `menu_items.dietary_tags TEXT[] NOT NULL DEFAULT '{}'`. Существующие блюда получают пустой массив, который означает только отсутствие подтвержденных тегов, а не доказательство dietary suitability. Теги не выводятся автоматически из ingredients/allergens; будущий M7 sync должен принимать явные нормализованные значения источника.
+**FAQ.** Источник содержит `id`, `category`, `question`, `answer`, `updated_at`, `active`. Qdrant хранит векторы, `content_hash` и метаданные. При синхронизации embeddings пересчитываются для изменённых записей, устаревшие точки удаляются. Случайный пустой активный источник не очищает непустой индекс; намеренная очистка доступна через CLI с `--allow-empty-source`. Синхронизация не требует перезапуска backend.
 
-MCP repository использует существующий SQLAlchemy model и для каждого tool call открывает транзакцию с `SET TRANSACTION READ ONLY`. `calculate_cart` читает актуальные rows одним запросом и вычисляет line totals/subtotal в Python integer minor units; таблицы cart/order не изменяются.
+## 8. Состояние диалога LangGraph
 
-## Реализация M5
+Официальный `langgraph-checkpoint-postgres==3.2.1` управляет собственной схемой в той же PostgreSQL:
 
-- Migration `0003` добавляет только nullable `menu_items.image_path VARCHAR(255)`; existing rows получают NULL, downgrade удаляет только колонку. Runtime считает значение недоверенным и проверяет его в media resolver, поэтому DB CHECK формата не добавлен.
-- `scripts.seed_dish_images.py` — отдельная ручная команда для 15 stable DEV UUID. Она требует exact явно заданный `APP_ENV=development`, до updates проверяет весь набор и в одной transaction меняет только `image_path`. Скрипт не запускается автоматически. Guard не подтверждает назначение `DATABASE_URL`; проверка target DB остаётся ответственностью разработчика.
+| Таблица | Назначение |
+|---|---|
+| `checkpoint_migrations` | Версии миграций библиотеки |
+| `checkpoints` | Метаданные и состояние по составному PK (`thread_id`, `checkpoint_ns`, `checkpoint_id`) |
+| `checkpoint_blobs` | Сериализованные значения каналов графа |
+| `checkpoint_writes` | Промежуточные записи и задачи графа |
 
-M5.2-A5.2-R1 проверил `0002 → 0003`, clean/repeated head upgrade, downgrade/re-upgrade, nullable `image_path`, ORM/schema match, official checkpoint compatibility и DEV image seed на новой isolated PostgreSQL 17 C.UTF-8 БД. Seed доказан idempotent, path-only, row-count preserving и atomic при отсутствии одного required UUID. Рабочая/development БД не использовалась.
+DDL этих таблиц не входит в SQLAlchemy ORM и Alembic приложения. `AsyncPostgresSaver` использует отдельный асинхронный пул Psycopg (`autocommit=True`, `prepare_threshold=0`, `row_factory=dict_row`); бизнес-данные обслуживаются SQLAlchemy/asyncpg.
 
-M5.2-A5.3-R2 не меняет schema/MCP contracts и не запускает M6 persistence. DEV seed содержит 15 dishes, из которых только duck UUID `b4ff81ab-64ae-5e4b-8d9f-2c0b977eaafe` (`dev-menu-011`) имеет `available=false`; image mapping остаётся `dishes/duck_leg_orange.jpg`. Working DB не изменялась; suite прошёл на isolated PostgreSQL 17 C.UTF-8 test DB.
+Отдельной таблицы корзины нет. JSON-совместимое состояние содержит этап диалога, позиции `{dish_id, quantity}`, ревизию черновика, ограниченные контексты навигации и уточнений, контакты, расчёт, данные подтверждения и восстановления. До 32 обработанных Telegram updates используются для защиты от повторов; до 10 типизированных семантических событий — для контекста без копирования полной переписки. Идентификаторы сессий и ревизии защищают от устаревших кнопок.
 
-- Persistent cart table не добавляется. Official checkpoint хранит JSON-safe bounded state: stage, current callback action/revision/optional destructive confirmation ID, canonical `{dish_id, quantity}`, candidates/full pending batch, optional pending destructive action/return stage/session ID, validated contacts, quote/revision, immutable current/archive confirmed snapshots и до 32 processed Telegram updates. Destructive callback data содержит bounded action name, integer draft revision и short opaque session ID без PII; остальные callbacks сохраняют action/revision.
-- M5.2-A2.1 добавляет только optional checkpoint values без DB migration: до 10 FIFO typed semantic events, `last_action` и trusted public `last_referenced_dish_name` до 80 символов. Raw user/assistant messages, contacts, IDs, callback/session payload, quote/confirmed bodies и replay responses не копируются в semantic history или LLM context. Старые checkpoints без этих keys читаются с empty defaults.
-- M5.2-A2.2 не меняет PostgreSQL/Alembic schema: составной cart plan и вложенные resolved dish IDs сохраняются в существующем JSON-safe `action_proposal`/`pending_batch`. После полной resolution/validation весь итоговый cart возвращается одним terminal graph update; отдельных writes на каждую операцию нет. Official saver может восстановить terminal pending write целиком при сбое финального checkpoint, поэтому наблюдаемое cart state остается old-or-complete, но не частичным.
-- M5.2-A4 также не требует migration: official checkpoint получил optional JSON-safe `checkout_suspended`, bounded return stage/mode, opaque 12-character navigation ID и independent 12-character summary session ID. Navigation context не копирует name/phone/address. Старые checkpoints используют отсутствующие keys как safe defaults; invalidated summary IDs не восстанавливаются из Telegram markup.
-- Complete A4 UX corrections также используют только optional checkpoint values: bounded `delivery_picker`, одноразовый `post_cancel_navigation_id` и transient `catalog_recovery_screen`. Picker содержит только даты/aware slot timestamps и opaque session, без contact PII; callback передаёт index, а не timestamp. Schema/Alembic и official saver tables не меняются.
-- Final A4 UX corrections, accepted 2026-11-24, добавляют только optional `stale_summary_navigation_id`; FAQ typing task и chat action в checkpoint не сохраняются. Root cart count и dish keyboard blocks вычисляются из существующего cart state. Cancel-checkout завершает старую session и использует отдельный `post_cancel_navigation_id`. DB schema, migrations, delivery settings и confirmed snapshots не меняются.
-- Validated name/phone/address находятся в checkpoint и поэтому являются PII. Unconfirmed draft очищается при cancel; до пяти confirmed snapshots суммарно сохраняются FIFO для M6. Production retention/pruning и удаление archive пока не определены.
-- `OrderSettingsRepository` читает `restaurant_settings['delivery_fee_minor']` внутри `SET TRANSACTION READ ONLY`; допускается только canonical non-negative integer string. Missing/invalid/negative value блокирует summary/confirmation.
-- Тот же repository fail closed читает `restaurant_timezone`, `delivery_schedule`, `delivery_slot_step_minutes`, `delivery_min_lead_minutes`, `delivery_booking_horizon_days`. `delivery_schedule` — JSON object с семью английскими weekday keys и массивами непересекающихся `["HH:MM", "HH:MM"]`; несколько интервалов в день разрешены, end исключён.
-- `python -m scripts.seed_settings` — явная DEV-only команда. Она вставляет только отсутствующие пять delivery-slot keys через `ON CONFLICT DO NOTHING`, не содержит и не меняет `delivery_fee_minor`, не выполняется на startup и не является M7 sync. Встроенное расписание синтетическое и демонстрирует формат, а не реальные часы ресторана.
+Составное изменение корзины сохраняется одним итоговым обновлением графа после полной проверки. При сбое финальной записи официальный saver может восстановить прежнее состояние либо весь итоговый набор изменений, но не отдельные операции корзины. Это не гарантия обязательного отката к прежнему состоянию при любом сбое.
 
-Будущий совместимый Google Sheets `Settings` format (не используется в M5.2-A4):
+## 9. Неотвеченные вопросы и защита данных
 
-| key | value | description | example |
-|---|---|---|---|
-| `restaurant_timezone` | IANA timezone | timezone ресторана | `Europe/Madrid` |
-| `delivery_schedule` | weekly JSON | интервалы доставки по дням | `{"monday":[["12:00","16:00"],["18:00","22:00"]],...}` |
-| `delivery_slot_step_minutes` | canonical integer | шаг slot grid | `30` |
-| `delivery_min_lead_minutes` | canonical integer | minimum lead | `60` |
-| `delivery_booking_horizon_days` | canonical integer | maximum local booking date offset | `7` |
-| `delivery_fee_minor` | canonical integer | EUR delivery fee in minor units | `350` |
-- В основной development-БД key установлен явной operator-операцией в `350` minor units. Это runtime data, не Alembic migration и не application default.
-- M5 не выполняет INSERT/UPDATE в `orders`, `order_items`, `calendar_jobs` или menu rows. Quote и confirmation остаются checkpoint draft; durable order появляется только в M6 после повторной проверки.
+При фактическом FAQ fallback, недоступности или ошибке создаётся запись `unanswered_questions` со статусом `pending`. Сохраняется нормализованный безопасный текст либо фиксированный маркер, без исходной переписки, Telegram/chat/thread identifiers и контекста заказа. Ошибка записи не изменяет пользовательский fallback. Административный просмотр только для чтения, до 100 последних записей; это не система назначения обращений операторам.
 
-## M6 durable placement и Calendar delivery (ACCEPTED, D78)
+Контакты необходимы для оформления и хранятся в заказах и checkpoint. На этапах сбора контактов они не передаются в LLM или FAQ embeddings. Контекст AI ограничен; технические логи не предназначены для хранения переписки и контактов. Локальная фильтрация свободного текста не гарантирует обнаружение всех персональных данных.
 
-`orders.status` начинается с `calendar_pending`; `calendar_jobs.status` — с `pending`, `attempt_count=0`. Одна `SERIALIZABLE` transaction с row locks на фактически проверяемые menu/settings исключает изменение цен/availability/fee/slot между authoritative validation и INSERT. `orders.confirmation_key` обеспечивает placement idempotency, unique `calendar_jobs.order_id` — one-job-per-order. Snapshot order/items после commit не пересчитывается по текущему меню.
+Очистка текущего черновика не удаляет исторические версии checkpoint. Политика сроков хранения и автоматическое удаление исторических персональных данных не реализованы. Полное соответствие GDPR и полное шифрование БД не заявляются.
 
-Business transaction и LangGraph checkpoint остаются разными transactions. Stable key сохраняется в summary checkpoint до business attempt; после business commit checkpoint хранит только `order_id` + key. D76 unknown outcome сохраняет original key/snapshot и `placement_reconciliation_pending`; до reconciliation checkpoint не разрешает destructive checkout transition. Recovery сверяет owner и immutable snapshot до current menu/settings validation. Historical checkpoint versions могут продолжать содержать PII; production pruning/retention не реализованы и полного удаления PII проект не заявляет.
+## 10. Миграции, демонстрационные данные и тестирование
 
-M6.2 не меняет schema head `0004`. Worker отдельной короткой transaction выбирает due `pending` job, фиксирует `processing` и увеличивает `attempt_count`, затем освобождает locks до Google HTTP. Успех одной transaction сохраняет `orders.calendar_event_id`, `orders.status=placed` и `calendar_jobs.status=succeeded`. Transient normal API failure возвращает ту же строку в `pending` с `next_attempt_at`; после пятой попытки либо permanent error устанавливается `failed`. D77 допускает recovery interrupted processing/DB finalization за этим budget на той же строке и stable event ID. Startup recovery переводит оставшийся `processing` в due `pending`. Manual retry сбрасывает budget только существующей failed job, не создавая строк.
+Миграции запускаются отдельно от старта приложения:
 
-## Нерешенные вопросы
-Schema head accepted M6 — `0004`. Production retention/pruning checkpoint history с PII остаётся отложенным риском. Calendar worker рассчитан на утверждённый single-instance deployment; production multi-instance lease/locking не реализован.
+| Ревизия | Изменение |
+|---|---|
+| `0001` | Восемь таблиц приложения, ключи, индексы и базовые CHECK-ограничения |
+| `0002` | `menu_items.dietary_tags` |
+| `0003` | Необязательный `menu_items.image_path` |
+| `0004` | Уникальность `calendar_jobs.order_id` |
 
-## DEV-only exact thread reset (D33)
+Команды из настроенного окружения приложения:
 
-Официальный `langgraph-checkpoint-postgres 3.2.1` при `aprune([thread_id], strategy="delete")` выполняет `DELETE` последовательно для `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` внутри одного `psycopg` transaction context. Успешный выход выполняет commit, исключение — rollback. Fault-injection integration test вызывает PostgreSQL exception после первого `DELETE` и подтверждает сохранение всех трёх наборов строк.
+```bash
+alembic upgrade head
+```
 
-Reset не затрагивает `checkpoint_migrations`, `conversation_state`, `menu_items`, `restaurant_settings`, `orders`, `order_items` и `calendar_jobs`. `status` выполняет только `SELECT`, сообщает `current_database()` и counts; confirmed snapshots считаются только через штатно десериализованный latest checkpoint official saver. При невозможности безопасного чтения возвращается `unknown`, а не `0`. Production retention/pruning остаётся задачей M6/D34.
+```bash
+python -m scripts.setup_checkpoints
+```
 
-R4.2 schema не меняет. В JSON-safe LangGraph state pristine catalog thread теперь явно получает `draft_revision=0` в том же catalog checkpoint, что и первый pending UI/replay transition. Это canonical initial value, не business mutation и не migration; navigation сохраняет 0, первая mutation сохраняет 1. Existing explicit invalid revision не исправляется автоматически.
+Вторая команда вызывает официальный `setup()` под PostgreSQL advisory lock и допускает повторный запуск. При включённом Telegram отсутствие схемы checkpoint или недоступность saver не приводят к незаметному переходу на хранение в памяти.
+
+Для разработки предусмотрены отдельные ручные команды:
+
+| Команда | Назначение |
+|---|---|
+| `python -m scripts.seed_menu` | Идемпотентное заполнение 15 демонстрационных блюд со стабильными UUID и `source_row_id`; конфликт откатывает транзакцию |
+| `python -m scripts.seed_settings` | Добавление отсутствующих пяти настроек интервалов доставки; не изменяет стоимость доставки |
+| `python -m scripts.seed_dish_images` | Привязка изображений к демонстрационным блюдам; требует `APP_ENV=development`, меняет только пути |
+
+Команды заполнения не являются миграциями и не запускаются автоматически. Перед их выполнением необходимо проверить целевую БД.
+
+Интеграционные проверки выполняются на изолированной тестовой PostgreSQL: чистая установка и повторное применение миграций, соответствие ORM и схемы, ограничения целостности, транзакционность, идемпотентность, совместимость checkpoint. Для тестов checkpoint используется отдельный `TEST_CHECKPOINT_DATABASE_URL` с `test` в имени БД; очистка ограничена созданными тестами синтетическими диалогами. Разрушительные операции на рабочей БД не допускаются.
+
+## 11. Границы текущей модели
+
+- Один ресторан и один экземпляр backend с Telegram polling и Calendar worker; распределённая координация нескольких экземпляров не реализована.
+- Нет отдельного хранилища корзин, брокера заданий и полноценной системы операторских обращений.
+- Автоматический retention/pruning исторических checkpoint с персональными данными отсутствует. Предусмотренный DEV-only сброс отдельного диалога не заменяет политику хранения данных и не удаляет бизнес-заказы.
+- Для промышленной эксплуатации необходимы отдельные решения по резервному копированию, управлению доступом, защите инфраструктуры и жизненному циклу персональных данных.

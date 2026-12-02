@@ -1,489 +1,414 @@
 # Restaurant AI Agent
 
-**M1–M7 ACCEPTED / TECHNICAL MVP ACCEPTED / DEVELOPMENT COMPLETE.** Владелец утвердил D121/ADR-056 2026-12-01. Это не означает, что учебный проект уже сдан или опубликован. D120 сохраняется: UX03 — deferred backlog, не реализован и не принят.
+**AI-ассистент ресторана в Telegram: консультации, интерактивное меню и оформление заказов на доставку.**
 
-## Overview
+Учебный full-stack MVP для одного демонстрационного ресторана. Техническая разработка завершена, согласованный функционал принят владельцем проекта. Это не заявление о промышленной готовности или сдаче проекта преподавателю.
 
-This repository contains the infrastructure, FAQ RAG, hybrid LangGraph order dialog, PostgreSQL-backed conversation checkpoints, and read-only MCP menu tools for a single synthetic restaurant. FAQ data is read from Google Sheets, embedded through OpenAI, indexed in Qdrant, and converted into a grounded Russian answer. Order language is extracted into a strict proposal while deterministic code owns cart mutations, pricing, validation, and confirmation.
+## 1. Назначение и возможности
 
-Cart/contact checkout state persists in the official checkpoint. M6 creates durable orders and immutable item snapshots, then delivers them idempotently to Google Calendar through a PostgreSQL-backed lifespan worker. P14 evidence is 735 unit PASS plus 22 isolated integration PASS; all required owner LIVE checks, P13 cleanup and final DEV verification are PASS. M1–M7 and technical MVP are owner-accepted; publication, demonstration and educational submission remain separate next-stage work.
+Проект автоматизирует ответы на типовые вопросы гостей и приём заказов, сокращая ручную работу сотрудников ресторана. Пользователь общается на русском языке естественными фразами или через кнопки Telegram.
 
-## Architecture
+- **FAQ:** поиск по базе знаний Google Sheets с помощью RAG, ответы на основе найденных материалов, безопасный ответ при отсутствии достоверной информации.
+- **Меню:** категории, карточки блюд, фотографии при наличии файлов, поиск, цены, состав, аллергены и явно заданные диетические теги.
+- **Корзина:** добавление нескольких блюд, изменение количества, удаление, расчёт стоимости на сервере.
+- **Доставка:** актуальная стоимость и расписание, выбор ближайшего или конкретного доступного времени, последовательный сбор имени, телефона и адреса.
+- **Заказ:** просмотр и редактирование итоговых данных, явное подтверждение, сохранение заказа в PostgreSQL и асинхронная передача в Google Calendar.
+- **Диалог:** сохранение состояния между сообщениями и перезапусками, уточнение неоднозначных запросов, приостановка и возобновление оформления без потери корзины и заполненных полей.
+- **Администрирование:** защищённая веб-панель, ручная синхронизация FAQ, меню и настроек, просмотр неотвеченных вопросов. Редактирование исходных данных выполняется в Google Sheets.
 
-- FastAPI owns the application lifespan, async PostgreSQL engine, and optional Telegram polling.
-- `app/rag/sheets_source.py` reads and validates the `FAQ` worksheet with read-only Google Sheets scope.
-- `app/rag/sync_service.py` compares content hashes, embeds only added/changed entries, and safely upserts/deletes Qdrant points.
-- `app/rag/retrieval.py` applies configurable `top_k` and score threshold.
-- `app/rag/answer_service.py` asks OpenAI for a structured support/conflict decision and only returns a grounded answer.
-- `app/bot` reuses one `python-telegram-bot` polling application and derives versioned HMAC thread IDs without storing raw chat IDs in graph state.
-- `app/agent` compiles one state-aware LangGraph with an official async PostgreSQL checkpointer; same-thread messages are serialized and Telegram update replay is bounded.
-- `app/orders` limits LLM authority to structured intent extraction and implements deterministic cart, contact, quote, and explicit confirmation rules.
-- `app/calendar` delivers persisted orders with a stable event ID, bounded retries, restart recovery, and no event-loop-blocking Google HTTP.
-- `app/menu` performs bounded menu search and deterministic integer-minor-unit cart calculation in transaction-level read-only PostgreSQL sessions.
-- `app/catalog_ui` defines the pure five-screen catalog state, renderer, navigation and bounded callback protocol used by the Telegram runtime.
-- `mcp_server` exposes six read-only tools over stdio: `search_menu`, `get_dish`, `calculate_cart`, `list_categories`, `browse_menu`, and `inspect_cart`; `app/mcp` contains the typed adapter and an application-scoped manager that reuses one initialized local child across Telegram operations.
-- `app/admin` provides the optional server-rendered administration, protected manual synchronization and bounded unanswered-question review.
-- PostgreSQL remains the application database; M2 does not use it as a second FAQ index-state store.
+## 2. Архитектура и технологии
 
-See [architecture](docs/ARCHITECTURE.md), [database architecture](docs/DATABASE_ARCHITECTURE.md), [decisions](docs/DECISIONS.md), [development status](docs/DEVELOPMENT_STATUS.md), [project handoff](docs/PROJECT_HANDOFF.md), and the [M5.2 design handoff](docs/M5_2_DESIGN_HANDOFF.md). Later decisions supersede older design-handoff text where they differ.
+Ключевой принцип — разделение вероятностных решений AI и детерминированной бизнес-логики. LLM распознаёт намерение и формирует структурированное предложение; сервер проверяет его, разрешает неоднозначности, рассчитывает цены и управляет состоянием заказа. AI не может самостоятельно подтвердить или записать заказ.
 
-## Stack
+```mermaid
+flowchart TD
+    U[Гость] <--> T[Telegram]
+    T <--> B[FastAPI / LangGraph]
+    B <--> L[OpenAI]
+    B --> R[FAQ RAG]
+    R <--> L
+    R <--> Q[(Qdrant)]
+    B --> O[Меню и оформление заказа]
+    O --> M[MCP stdio]
+    M --> P[(PostgreSQL)]
+    O --> P
+    B <--> P
+    A[Администратор] --> S[Веб-панель / синхронизация]
+    G[Google Sheets] --> S
+    S --> Q
+    S --> P
+    P <--> W[Calendar worker]
+    W <--> C[Google Calendar]
+```
 
-- Python 3.12 and `uv`
-- FastAPI, SQLAlchemy async, asyncpg, Alembic, PostgreSQL
-- LangChain Core/OpenAI, OpenAI embeddings/chat
-- LangGraph and `langgraph-checkpoint-postgres`
-- Qdrant and `qdrant-client`
-- `gspread` with a Google service account
-- `python-telegram-bot` long polling
-- Python MCP SDK v2 with local stdio transport
-- pytest, HTTPX, Docker Compose
+| Область | Технологии |
+|---|---|
+| Backend | Python 3.12, FastAPI, SQLAlchemy async, asyncpg, Psycopg, Alembic |
+| AI и управление диалогом | OpenAI API, LangChain, LangGraph, официальный PostgreSQL Checkpointer |
+| RAG | OpenAI embeddings, Qdrant, qdrant-client |
+| Инструменты AI | Python MCP SDK v2, локальный stdio transport |
+| Интерфейсы | python-telegram-bot (long polling), серверный HTML для админ-панели |
+| Интеграции | Google Sheets (gspread), Google Calendar API |
+| Инфраструктура и качество | Docker Compose, uv, pytest, HTTPX, Ruff |
 
-All direct Python dependencies are pinned in `pyproject.toml` and resolved in `uv.lock`.
+Прямые Python-зависимости закреплены в `pyproject.toml`, разрешённые версии — в `uv.lock`.
 
-## Prerequisites
+### MCP-инструменты
 
-- Python 3.12
-- `uv` 0.9.11 or compatible
-- Docker with Docker Compose for the complete local stack
-- For live FAQ use only: an OpenAI API key and a Google service-account JSON file
+| Инструмент | Назначение |
+|---|---|
+| `search_menu` | Поиск доступных блюд по запросу, категории и тегам |
+| `list_categories` | Категории с доступными блюдами |
+| `browse_menu` | Постраничный просмотр категории |
+| `get_dish` | Актуальные сведения о блюде |
+| `inspect_cart` | Проверка наличия и текущих цен позиций |
+| `calculate_cart` | Строгий расчёт стоимости доступной корзины без доставки |
 
-## Environment
+Все шесть инструментов работают в транзакциях PostgreSQL только для чтения. MCP-сервер — отдельный локальный процесс, управляемый backend, а не самостоятельный сетевой сервис. Запись заказов выполняется бизнес-слоем приложения.
+
+### Структура репозитория
+
+| Путь | Назначение |
+|---|---|
+| `app/bot`, `app/catalog_ui` | Telegram, каталог, кнопки и доставка ответов |
+| `app/agent`, `app/orders` | LangGraph, маршрутизация, корзина и оформление |
+| `app/rag` | FAQ, индексация и поиск |
+| `app/menu`, `app/mcp`, `mcp_server` | Меню и MCP |
+| `app/calendar` | Фоновая передача заказов в Calendar |
+| `app/admin`, `app/synchronization` | Администрирование и синхронизация |
+| `app/db`, `alembic` | Модели и миграции PostgreSQL |
+| `app/core`, `app/api` | Конфигурация, логирование, health endpoints |
+| `scripts`, `fixtures`, `tests`, `docs` | Служебные команды, демонстрационные данные, тесты, документация |
+
+Подробности: [Архитектура приложения](docs/ARCHITECTURE.md) и [Архитектура базы данных](docs/DATABASE_ARCHITECTURE.md).
+
+## 3. Установка и запуск
+
+### 3.1. Предварительные требования
+
+- Git, Docker и Docker Compose v2.
+- Для запуска Python вне контейнера: Python 3.12 и `uv` 0.9.11 или совместимая версия.
+- Для полной демонстрации: собственный Telegram-бот, ключ OpenAI API с доступом к моделям, Google service account, тестовые Google Sheets и Google Calendar.
+
+Склонируйте репозиторий по HTTPS-адресу из меню Code на GitHub и перейдите в его корневую директорию. Все дальнейшие команды выполняются из неё.
+
+### 3.2. Базовый запуск без внешних API
+
+Создайте локальную конфигурацию (только при первом запуске):
 
 ```bash
 cp .env.example .env
 ```
 
-`DATABASE_URL` is required and has no Python default. The values in `.env.example` are demonstration-only. Keep `POSTGRES_PASSWORD` and the password in `DATABASE_URL` consistent. Never commit `.env` or credentials.
+В `.env` замените демонстрационный пароль PostgreSQL на собственный, согласовав `POSTGRES_PASSWORD` и пароль в `DATABASE_URL`. Для Compose используются имена сервисов `postgres` и `qdrant`. Оставьте `TELEGRAM_ENABLED`, `FAQ_ENABLED`, `GOOGLE_CALENDAR_ENABLED` и `ADMIN_ENABLED` равными `false` на время первоначальной настройки.
 
-When Telegram is enabled, generate one independent thread-identity secret and keep it stable in the ignored `.env`:
+```bash
+docker compose config -q
+docker compose up -d --build postgres qdrant
+```
+
+Дождитесь состояния `healthy` у PostgreSQL (`docker compose ps`). Примените миграции и отдельно инициализируйте служебные таблицы LangGraph:
+
+```bash
+docker compose run --rm --no-deps backend /app/.venv/bin/alembic upgrade head
+docker compose run --rm --no-deps backend /app/.venv/bin/python -m scripts.setup_checkpoints
+```
+
+Миграции не запускаются автоматически при старте приложения. Обе команды можно повторять. Актуальная ревизия Alembic — `0004`.
+
+Для заполнения новой демонстрационной БД используйте готовые CSV (не запускайте импорт в рабочую БД ресторана):
+
+```bash
+docker compose run --rm --no-deps backend /app/.venv/bin/python -m scripts.sync_menu --fixture fixtures/menu.csv
+docker compose run --rm --no-deps backend /app/.venv/bin/python -m scripts.sync_settings --fixture fixtures/settings.csv
+docker compose up -d backend
+```
+
+Проверка:
+
+```bash
+docker compose ps
+curl --fail http://localhost:8000/health/live
+curl --fail http://localhost:8000/health/ready
+curl --fail http://localhost:6333/healthz
+docker compose logs --tail=100 backend
+```
+
+`/health/live` проверяет жизнеспособность процесса; `/health/ready` — доступность PostgreSQL и, при включённом Telegram, готовность checkpoint-схемы. Ошибка готовности возвращает HTTP 503. Эти проверки не подтверждают работоспособность всех внешних API.
+
+Backend по умолчанию доступен только на `127.0.0.1:8000`. PostgreSQL не публикует порт на хосте. **Qdrant в текущем Compose публикует порт 6333 без ограничения loopback**: запускайте стек в доверенной локальной среде, ограничьте внешний доступ сетевыми средствами. Не выставляйте демонстрационный стек в Интернет.
+
+### 3.3. Настройка внешних сервисов
+
+**Telegram.** Создайте бота через `@BotFather`, получите токен. Для псевдонимизации идентификаторов диалогов сгенерируйте отдельный секрет:
 
 ```bash
 openssl rand -hex 32
 ```
 
-Store the output as `THREAD_ID_HMAC_SECRET`; do not reuse the Telegram token. `THREAD_ID_HMAC_KEY_ID=v1` identifies the derivation namespace. Changing either value starts new conversation threads; existing checkpoints are not migrated automatically.
+**OpenAI.** Создайте API-ключ в собственном аккаунте OpenAI Platform и настройте доступный бюджет. По умолчанию используются `gpt-4.1` и `text-embedding-3-small` (1536 измерений).
 
-FAQ and Telegram are disabled by default, so ordinary local startup requires neither OpenAI/Google credentials nor a Telegram token. Relevant FAQ settings are:
+**Google.** Создайте проект Google Cloud, включите Google Sheets API и Google Calendar API, создайте service account и сохраните его JSON-ключ в локальной игнорируемой директории `secrets/`. Предоставьте этому аккаунту доступ к таблице на чтение (Viewer), а к отдельному тестовому календарю — право изменять события. Возможность предоставления доступа зависит от политики Google Workspace. Используйте ID таблицы и ID календаря, а не их названия.
 
-Admin is also disabled by default. To enable it, set all four values; there are no
-default credentials:
+Заполните следующие параметры в `.env` (значения в угловых скобках — placeholders, замените их своими):
 
-```text
+```dotenv
+TELEGRAM_ENABLED=true
+TELEGRAM_BOT_TOKEN=<токен бота>
+THREAD_ID_HMAC_SECRET=<отдельный случайный секрет>
+THREAD_ID_HMAC_KEY_ID=v1
+FAQ_ENABLED=true
+OPENAI_API_KEY=<ключ OpenAI>
+OPENAI_CHAT_MODEL=gpt-4.1
+OPENAI_EMBEDDING_MODEL=text-embedding-3-small
+OPENAI_EMBEDDING_DIMENSIONS=1536
+GOOGLE_SHEETS_SPREADSHEET_ID=<ID таблицы>
+GOOGLE_CREDENTIALS_PATH=./secrets/google-service-account.json
+GOOGLE_CALENDAR_ENABLED=true
+GOOGLE_CALENDAR_ID=<ID тестового календаря>
+```
+
+Не меняйте HMAC-секрет и его key ID без необходимости: изменение создаёт новые идентификаторы диалогов, существующие checkpoint автоматически не переносятся. Compose монтирует Google JSON в контейнер только для чтения и самостоятельно задаёт путь внутри контейнера. Секреты не включаются в образ.
+
+### 3.4. Подготовка Google Sheets
+
+Создайте три листа с точными именами и заголовками:
+
+| Лист | Заголовки |
+|---|---|
+| `FAQ` | `id,category,question,answer,updated_at,active` |
+| `Menu` | `id,name,description,category,ingredients,allergens,dietary_tags,price_minor,available,image_path` |
+| `Settings` | `key,value` |
+
+Для FAQ перенесите записи из [fixtures/faq_sample.json](fixtures/faq_sample.json) в строки листа, по одному объекту на строку. Это небольшой демонстрационный набор, не полный набор итоговой LIVE-проверки. Используйте стабильные уникальные ID, даты ISO 8601 и `true/false` для активности.
+
+Импортируйте [fixtures/menu.csv](fixtures/menu.csv) и [fixtures/settings.csv](fixtures/settings.csv) в соответствующие листы как UTF-8 CSV с разделителем-запятой. Идентификаторы, числовые и логические поля, а также значения Settings рекомендуется хранить как обычный текст, исключая автоматическое преобразование локалью таблицы.
+
+- Списки ингредиентов, аллергенов и тегов разделяются `;`. Цена — целое число евроцентов (`750` = 7,50 EUR). Теги задаются явно, не выводятся из отсутствия аллергенов.
+- `Settings` содержит ровно шесть ключей: `restaurant_timezone`, `delivery_schedule`, `delivery_slot_step_minutes`, `delivery_min_lead_minutes`, `delivery_booking_horizon_days`, `delivery_fee_minor`.
+- Демонстрационные настройки: `Europe/Madrid`, шаг 30 минут, минимальное время подготовки 60 минут, горизонт 7 дней, доставка 3,50 EUR. Расписание хранится в одной JSON-ячейке, пример есть в CSV.
+
+### 3.5. Админ-панель и полный запуск
+
+При необходимости включите панель в `.env`:
+
+```dotenv
 ADMIN_ENABLED=true
 ADMIN_USERNAME=admin
-ADMIN_PASSWORD=<independent printable-ASCII password of at least 12 characters>
-ADMIN_CSRF_SECRET=<independent random secret of at least 32 characters>
+ADMIN_PASSWORD=<отдельный пароль ASCII не менее 12 символов>
+ADMIN_CSRF_SECRET=<отдельный секрет не менее 32 символов>
 ```
 
-`ADMIN_PASSWORD` must use printable ASCII (`U+0020`–`U+007E`): spaces and safe
-ASCII special characters are supported, while Unicode and control characters are
-rejected because FastAPI's HTTP Basic decoder accepts ASCII credentials only.
-Generate values without copying them into shell history, for example with
-`openssl rand -base64 24` for the password and `openssl rand -hex 32` for the
-CSRF secret, then place them only in the ignored environment/secret store. Never
-reuse `THREAD_ID_HMAC_SECRET`, Telegram or OpenAI credentials. Configuration
-errors and Settings repr hide these secret inputs.
+Для генерации пароля и CSRF-секрета используйте соответственно:
 
-Optional dish photos use `MENU_MEDIA_ROOT`. Compose sets it to `/app/static` and
-mounts host `./static` read-only. Put lowercase JPEG/PNG files under
-`static/dishes/`; missing, unsafe, corrupt, oversized, or caption-incompatible
-media safely falls back to the unchanged text dish card. Media files are ignored
-by Git and the Docker build context.
-
-For an acknowledged `DISH_DETAIL` photo with the same logical `image_path`, a
-quantity change edits only the existing Telegram caption and keyboard. It does
-not reopen, reread, decode, or upload the local file. Removing or corrupting the
-local file therefore does not affect that already-delivered photo; every new
-upload still performs complete current resolver validation. Telegram text
-fallback is limited to an explicit set of confirmed media-specific rejections.
-
-```text
-FAQ_ENABLED
-OPENAI_API_KEY
-OPENAI_CHAT_MODEL
-LLM_DEBUG_RESPONSE_JSON
-OPENAI_EMBEDDING_MODEL
-OPENAI_EMBEDDING_DIMENSIONS
-GOOGLE_SHEETS_SPREADSHEET_ID
-GOOGLE_CREDENTIALS_PATH
-GOOGLE_CALENDAR_ENABLED
-GOOGLE_CALENDAR_ID
-GOOGLE_CALENDAR_HTTP_TIMEOUT_SECONDS
-GOOGLE_CALENDAR_POLL_INTERVAL_SECONDS
-QDRANT_URL
-QDRANT_COLLECTION
-FAQ_RETRIEVAL_TOP_K
-FAQ_RETRIEVAL_SCORE_THRESHOLD
-FAQ_REQUEST_TIMEOUT_SECONDS
-FAQ_MAX_CONTEXT_CHARACTERS
-MCP_STARTUP_TIMEOUT_SECONDS
-MCP_TOOL_TIMEOUT_SECONDS
-MCP_SHUTDOWN_TIMEOUT_SECONDS
+```bash
+openssl rand -base64 24
+openssl rand -hex 32
 ```
 
-`LLM_DEBUG_RESPONSE_JSON` по умолчанию выключен. Значение `true` действует только при
-`APP_ENV=development`, `dev` или `local`; в production оно принудительно игнорируется.
-Debug record содержит только распарсенную API DTO после структурной валидации: произвольные
-строки блюда, selectors и clarification заменяются на `[REDACTED]`, структура и quantities
-сохраняются, а запись ограничена 4000 символами. Prompts, user message, raw HTTP response,
-headers, credentials и непроверенный model text не логируются.
+Сначала выполните синхронизацию с подготовленными листами (одноразовые контейнеры читают обновлённый `.env`):
 
-To use Google Sheets, create a service account, enable Google Sheets API access, share the spreadsheet with the service-account email as Viewer, and set `GOOGLE_CREDENTIALS_PATH` to the local JSON file. The adapter requests the read-only Sheets scope. The spreadsheet must contain a worksheet named `FAQ` with these headers:
-
-```text
-id | category | question | answer | updated_at | active
+```bash
+docker compose run --rm --no-deps backend /app/.venv/bin/python -m scripts.sync_faq
+docker compose run --rm --no-deps backend /app/.venv/bin/python -m scripts.sync_menu
+docker compose run --rm --no-deps backend /app/.venv/bin/python -m scripts.sync_settings
 ```
 
-Use stable unique `id` values. Empty rows are skipped, inactive rows are removed from the searchable index, and invalid/duplicate/PII-like active rows abort synchronization so the previous usable index remains recoverable.
+Убедитесь, что все команды завершились успешно. Затем пересоздайте backend, чтобы он прочитал новую конфигурацию:
 
-Google Calendar is disabled by default. Before M6.3 LIVE acceptance, set `GOOGLE_CREDENTIALS_PATH`, `GOOGLE_CALENDAR_ID`, and `GOOGLE_CALENDAR_ENABLED=true`; do not commit real values. The worker polls every 5 seconds and uses a 15-second HTTP timeout. Failed jobs are automatically attempted at most five times with 30-second, 2-minute, 10-minute, and 30-minute waits. To start a fresh bounded cycle for one exact failed durable order, run `python -m scripts.retry_calendar_job <ORDER_UUID>`. The command changes only the existing job; the normal worker performs the Google operation.
+```bash
+docker compose up -d --build --force-recreate backend
+docker compose logs --tail=100 backend
+curl --fail http://localhost:8000/health/ready
+```
 
-## Local run
+Откройте своего бота в Telegram и отправьте `/start`. Админ-панель доступна по адресу [http://127.0.0.1:8000/admin](http://127.0.0.1:8000/admin) при включённом `ADMIN_ENABLED`.
 
-Run PostgreSQL separately, set `DATABASE_URL` for the host, then:
+Демонстрационные фотографии поставляются в `static/dishes/` вместе с репозиторием. Инструкция по добавлению и замене фотографий приведена в разделе 4.1.
+
+Остановка без удаления данных:
+
+```bash
+docker compose down
+```
+
+Не используйте `down -v`, если необходимо сохранить PostgreSQL и Qdrant.
+
+### 3.6. Альтернативный запуск Python на хосте
+
+При наличии отдельно запущенных PostgreSQL и Qdrant задайте в `.env` доступные с хоста адреса, локальный путь к Google JSON и `MENU_MEDIA_ROOT=./static`. Остановите другой экземпляр Telegram polling для того же токена. Затем:
 
 ```bash
 uv sync --frozen
+uv run alembic upgrade head
+uv run python -m scripts.setup_checkpoints
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-The example `DATABASE_URL` and `QDRANT_URL` use Compose service names (`postgres`, `qdrant`); use host-reachable addresses outside Compose. Apply the migrations below before relying on application tables. If Telegram is enabled, initialize the separate checkpoint schema before starting polling.
+Синхронизация выполняется теми же модулями через `uv run python -m scripts.sync_faq`, `uv run python -m scripts.sync_menu` и `uv run python -m scripts.sync_settings`. Для запуска FAQ с JSON вместо Sheets существует `uv run python -m scripts.sync_faq --fixture fixtures/faq_sample.json`; OpenAI embeddings и Qdrant всё равно необходимы.
 
-`GET /health/live` reports process liveness. `GET /health/ready` returns `200` only when PostgreSQL accepts a query and, when Telegram is enabled, the checkpoint schema is usable. Failures return `503` without exposing the DSN.
+## 4. Работа с данными и администрирование
 
-## Docker
+Google Sheets — редактируемый источник, PostgreSQL — источник актуальных операционных данных меню, доставки и заказов, Qdrant — поисковый индекс FAQ. Runtime не читает Sheets при каждом запросе.
 
-```bash
-cp .env.example .env
-docker compose up --build
-```
+В панели администратора можно открыть исходную таблицу, независимо синхронизировать FAQ, Menu и Settings, посмотреть результат и последние 100 неотвеченных вопросов. Изменения после успешной синхронизации используются без перезапуска backend.
 
-This starts `backend`, `postgres`, and `qdrant` with persistent volumes. By default
-the backend port is published only on `127.0.0.1` through
-`${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-8000}:8000`; remote clients therefore
-cannot use either Admin or host-published health endpoints. The Compose bind mount uses host path `GOOGLE_CREDENTIALS_PATH` (or `/dev/null` when unset), read-only at the configured container path; credentials are not copied into the image. The MCP server is not a separate Compose service: backend lifespan starts one local stdio child before Telegram polling, reuses it for catalog and order operations, and closes it during shutdown.
+CLI-альтернатива при работающем backend:
 
 ```bash
-docker compose config
-docker compose ps
-curl --fail http://localhost:8000/health/live
-curl --fail http://localhost:8000/health/ready
-curl --fail http://localhost:6333/healthz
-docker compose logs backend
-```
-
-## FAQ synchronization
-
-Synchronization is an explicit, repeatable operator action and does not require an application restart:
-
-```bash
-uv run python -m scripts.sync_faq
 docker compose exec backend /app/.venv/bin/python -m scripts.sync_faq
+docker compose exec backend /app/.venv/bin/python -m scripts.sync_menu
+docker compose exec backend /app/.venv/bin/python -m scripts.sync_settings
 ```
 
-For offline development, a synthetic JSON source can replace Google Sheets, but OpenAI embeddings and Qdrant are still required by the production CLI:
+- FAQ: сравнение хешей содержимого, embeddings только для изменённых записей, удаление неактивных. Неожиданно пустой активный источник блокируется; несовместимая модель embeddings требует нового индекса или запланированной переиндексации. FAQ sync не является атомарной транзакцией PostgreSQL.
+- Menu: полный снимок, а не частичное обновление. Пропущенные строки становятся недоступными, физического удаления нет. Пустой источник отклоняется. Стабильные ID сохраняют связи с историческими заказами.
+- Settings: все шесть ключей проверяются до атомарного применения. Невалидный снимок не применяется частично.
+
+Не запускайте CLI-синхронизацию одновременно с синхронизацией через админ-панель. Панель защищена Basic Auth, подписанными CSRF-токенами и локальной блокировкой параллельных операций; это не распределённая блокировка.
+
+### 4.1. Добавление и обновление фотографий блюд
+
+В репозитории предусмотрены 15 демонстрационных фотографий, соответствующих путям в `fixtures/menu.csv`. Фотографии не обязательны для запуска: при отсутствии или невалидности файла бот показывает текстовую карточку. Docker Compose монтирует `./static` в `/app/static` только для чтения; файлы не включаются в Docker-образ.
+
+1. При необходимости создайте каталог в корне проекта:
+
+   ```bash
+   mkdir -p static/dishes
+   ```
+
+2. Поместите в него собственные или разрешённые к публикации фотографии. Поддерживаются `.jpg`, `.jpeg`, `.png` в нижнем регистре; максимум 5 МиБ на файл, 4096 пикселей по каждой стороне и 16 млн пикселей суммарно. Используйте безопасные имена латиницей, например `bruschetta_tomatoes.jpg`. Для демонстрации обычно достаточно оптимизированных JPEG размером 100–500 КБ.
+3. В листе Google Sheets `Menu` заполните `image_path` относительным путём без префикса `static/`:
+
+   | Блюдо | image_path |
+   |---|---|
+   | Брускетта с томатами | `dishes/bruschetta_tomatoes.jpg` |
+   | Запечённый камамбер | `dishes/baked_camembert.jpg` |
+   | Греческий салат | `dishes/greek_salad.jpg` |
+
+4. Синхронизируйте полный лист Menu через админ-панель либо командой:
+
+   ```bash
+   docker compose exec backend /app/.venv/bin/python -m scripts.sync_menu
+   ```
+
+   Для локального демонстрационного источника вместо Sheets обновите `fixtures/menu.csv` и используйте:
+
+   ```bash
+   docker compose exec backend /app/.venv/bin/python -m scripts.sync_menu --fixture fixtures/menu.csv
+   ```
+
+   Не передавайте частичный снимок меню: отсутствующие строки будут деактивированы. Пустое значение `image_path` отключает фотографию блюда.
+5. Откройте новую карточку доступного блюда в Telegram. При работающем монтировании каталога пересборка образа и перезапуск backend не требуются. Если заменён файл с тем же именем, уже отправленная фотокарточка может сохранить старое изображение: изменение количества редактирует только подпись и кнопки. Для проверки откройте меню заново и перейдите к карточке блюда.
+
+Файлы фотографий отслеживаются Git, но не загружаются автоматически в Google Sheets и не хранятся в PostgreSQL: в БД сохраняется только относительный путь. При публикации новых фотографий проверяйте права использования, размер и отсутствие чувствительных метаданных.
+
+## 5. Надёжность и обработка исключений
+
+| Ситуация | Поведение приложения |
+|---|---|
+| FAQ не содержит подтверждённого ответа | Безопасный fallback вместо выдуманного ответа; регистрация неотвеченного вопроса |
+| Некорректное предложение LLM или неоднозначное блюдо | Структурная и доменная проверка, уточнение или безопасный отказ; ограниченный повтор только для разрешённых ошибок |
+| Невалидные контакты или время доставки | Детерминированная проверка, предложение исправить данные |
+| Изменение цены, доступности или условий доставки | Повторная проверка перед записью; при необходимости новый итог и явное подтверждение |
+| Повторный Telegram update или устаревшая кнопка | Проверка replay, версии корзины и сессии; защита от повторной мутации |
+| Ошибка сохранения заказа | Транзакционная целостность; при неопределённом результате commit — сверка по стабильному ключу до повторной попытки |
+| Ошибка Google Calendar | Заказ остаётся в PostgreSQL; фоновая задача повторяет передачу с ограниченным бюджетом и стабильным ID события |
+| Ошибка MCP или Telegram API | Ограниченные таймауты, безопасная обработка отказа; неоднозначная доставка не повторяется вслепую |
+| Некорректная фотография | Текстовая карточка вместо медиа |
+
+Заказ, исторические позиции и задача Calendar создаются в одной транзакции PostgreSQL `SERIALIZABLE`. Уникальные ключи защищают от дублирования. После подтверждения Telegram сообщает о сохранении заказа и ожидающей передаче ресторану, не выдавая ещё не завершённую интеграцию за успех.
+
+Calendar worker проверяет задачи каждые 5 секунд, HTTP timeout — 15 секунд по умолчанию. Для обычных повторяемых ошибок предусмотрено до пяти попыток с интервалами 30 секунд, 2, 10 и 30 минут; восстановление прерванной обработки использует тот же ID события. Для конкретной окончательно неуспешной задачи оператор может инициировать новый цикл:
 
 ```bash
-uv run python -m scripts.sync_faq --fixture fixtures/faq_sample.json
+docker compose exec backend /app/.venv/bin/python -m scripts.retry_calendar_job ORDER_UUID
 ```
 
-The command prints JSON counters for added, updated, removed, unchanged, inactive, empty, and error records. Stable Qdrant point IDs prevent duplicates. A collection metadata point records the embedding model and vector size; a mismatch fails explicitly. If the embedding model changes intentionally, use a new collection name or perform an explicitly planned reindex—do not silently reuse incompatible vectors.
+Замените `ORDER_UUID` идентификатором существующего заказа. Команда не создаёт новый заказ или новую задачу.
 
-If a source unexpectedly contains zero active FAQ rows while the collection still contains FAQ points, synchronization fails without deleting the index. An intentional full cleanup requires an explicit destructive opt-in:
+## 6. Логирование и защита данных
+
+Централизованное логирование реализовано в `app/core/logging.py` на основе стандартного Python logging с JSON-форматированием. Уровень задаётся `LOG_LEVEL` (по умолчанию `INFO`). Логи доступны через `docker compose logs backend`.
+
+- Структурированные события содержат технические категории, результат операции, длительность и тип исключения там, где это предусмотрено.
+- HTTP-диагностика Telegram не содержит токен в endpoint. Централизованный redactor маскирует известные секреты, credentials в URL/headers и traceback; JSON formatter дополнительно проверяет поля событий.
+- FAQ фиксирует метаданные результата и случайный correlation ID без исходного вопроса, ответа, контекста поиска или идентификатора пользователя.
+- Неотвеченные вопросы сохраняются отдельно в PostgreSQL: нормализованный текст либо безопасный маркер при обнаружении чувствительных/невалидных данных. Ошибка записи не блокирует fallback пользователю.
+- `LLM_DEBUG_RESPONSE_JSON` выключен по умолчанию, разрешён только в local/dev/development; логируется ограниченная очищенная структурированная DTO, не исходный prompt или HTTP-ответ.
+
+Контактные поля при оформлении обрабатываются детерминированно, без отправки в LLM/RAG. Контакты и полный checkpoint не включаются в контекст модели. HMAC используется для псевдонимизации идентификатора диалога. Свободный текст проверяется на известные признаки PII, но полное обнаружение произвольных персональных данных не гарантируется.
+
+Контакты сохраняются в заказах и могут присутствовать в исторических checkpoint. Для демонстрации используйте только синтетические данные и отдельный календарь. `.env`, JSON-ключи, резервные копии, логи и локальные архивы не должны попадать в публикуемый репозиторий. Не публикуйте вывод конфигурации с секретами. Удалённый доступ к Basic Auth допустим только через корректно настроенный HTTPS и доверенную сетевую инфраструктуру.
+
+## 7. Тестирование
+
+Используются модульные тесты, интеграционные проверки реальных PostgreSQL/Qdrant и MCP stdio, LLM evaluation и ручные сквозные LIVE-сценарии. Unit-тесты используют синтетические данные и mocks, не требуют реальных ключей внешних API.
+
+### Запуск автоматизированных тестов
 
 ```bash
-python -m scripts.sync_faq --allow-empty-source
+uv sync --frozen
+uv run pytest -q tests/unit
 ```
 
-Use this flag only after independently confirming that an empty source is intended. The collection metadata point is preserved. The default retrieval threshold is `0.30`, calibrated on the synthetic live FAQ set; re-evaluate it when the dataset or embedding model changes.
-
-## Menu and Settings synchronization (M7.1)
-
-The same Viewer service account and `GOOGLE_SHEETS_SPREADSHEET_ID` are used for worksheets named exactly `Menu` and `Settings`. Google access is read-only and uses finite 5-second connect / 15-second read HTTP timeouts. The runtime never queries Sheets: each explicit command first loads and validates the complete snapshot, then opens one PostgreSQL transaction. Confirm the target `DATABASE_URL` independently; do not point these commands at a working restaurant database without owner approval.
-
-`Menu` exact headers are:
-
-```text
-id,name,description,category,ingredients,allergens,dietary_tags,price_minor,available,image_path
-```
-
-`id`, `name`, `category`, `ingredients`, `price_minor`, and `available` are required. Lists use semicolons with no empty elements. `description`, `allergens`, `dietary_tags`, and `image_path` may be empty. CSV duplicate headers, short/long rows and missing cells are rejected. `price_minor` is canonical non-negative EUR cents such as `350`, never a decimal or localized money display, and cannot exceed PostgreSQL `INTEGER` maximum `2147483647`. Boolean accepts only actual booleans or case-insensitive `true/false`, `1/0`, `yes/no`. An image reference, when present, must match the existing `dishes/safe_name.jpg|jpeg|png` contract; no image is downloaded or externally checked.
-
-`Settings` exact headers are `key,value` and the source must contain exactly these six unique keys: `restaurant_timezone`, `delivery_schedule`, `delivery_slot_step_minutes`, `delivery_min_lead_minutes`, `delivery_booking_horizon_days`, and `delivery_fee_minor`. Timezone, weekly JSON schedule and numeric values use the existing runtime validators; `delivery_fee_minor` also cannot exceed PostgreSQL `INTEGER` maximum `2147483647`. Unknown, duplicate, missing, localized, or ambiguous values reject the whole snapshot. A changed value receives a new timezone-aware `updated_at`; an unchanged value preserves its timestamp.
-
-Import [fixtures/menu.csv](fixtures/menu.csv) into `Menu` and [fixtures/settings.csv](fixtures/settings.csv) into `Settings` as UTF-8 comma-separated files. Format identifier, integer, boolean and Settings value columns as plain text to prevent locale conversion. Verify the exact headers and that `delivery_schedule` remains one JSON cell. These are demonstrational DEV values, including delivery fee `350`; they are not production restaurant configuration. The owner creates/populates the real Sheet manually.
-
-Run independent live-source synchronization:
+Для интеграционных тестов отдельно подготовьте изолированные PostgreSQL БД с `test` в имени и доступный Qdrant. Не используйте рабочую БД. Для проверки миграций нужна отдельная пустая БД; для остальных PostgreSQL групп предварительно примените миграции к соответствующим тестовым БД. Примеры ниже предполагают отдельный локальный PostgreSQL на порту 5432, а не непубликуемый PostgreSQL из основного Compose. Замените `user:password` тестовыми учётными данными.
 
 ```bash
-python -m scripts.sync_menu
-python -m scripts.sync_settings
+TEST_DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/restaurant_migration_test uv run pytest -q tests/integration/test_migrations.py
+TEST_QDRANT_URL=http://localhost:6333 uv run pytest -q tests/integration/test_faq_qdrant.py
+TEST_CHECKPOINT_DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/restaurant_checkpoint_test uv run pytest -q tests/integration/test_agent_checkpoint_postgres.py tests/integration/test_catalog_ui_checkpoint_postgres.py
+TEST_MCP_DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/restaurant_mcp_test uv run pytest -q tests/integration/test_mcp_stdio_postgres.py tests/integration/test_m5_order_postgres.py
+TEST_DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/restaurant_business_test uv run pytest -q tests/integration/test_m6_order_placement_postgres.py tests/integration/test_m6_calendar_postgres.py tests/integration/test_m7_synchronization_postgres.py tests/integration/test_m7_admin_postgres.py
 ```
 
-Run Google-free fixture mode against a confirmed disposable/development database:
+Это примеры групп проверок, не точная команда исторического итогового прогона. Остальные интеграционные тесты находятся в `tests/integration/`. Проверки с внешними API могут требовать дополнительных настроек; пропущенные тесты не следует считать успешно выполненными.
 
-```bash
-python -m scripts.sync_menu --fixture fixtures/menu.csv
-python -m scripts.sync_settings --fixture fixtures/settings.csv
-```
+### Итоговые результаты технической приёмки
 
-Success prints safe JSON counts (`read`, `created`, `updated`, `deactivated`, `unchanged`, as applicable) and exits zero. Validation/DB failure exits nonzero without partial commit, credentials, DSN, raw Google response, or stack trace. `Menu` is a complete authoritative snapshot, never a partial patch: empty source is rejected, and every existing row omitted from a valid nonempty source becomes unavailable. This can deactivate dishes during a partial upload. Physical deletion is prohibited; returning the same ID restores the existing UUID, preserving historical references. Repeating an unchanged sync creates no duplicates or needless updates. Sheets outage leaves previously synchronized PostgreSQL data usable and does not require backend restart.
+| Проверка | Результат |
+|---|---:|
+| Unit-тесты | 735 PASS, 0 failed, 0 skipped |
+| Изолированные интеграционные тесты | 22 PASS, 0 failed, 0 skipped |
+| Всего автоматизированных проверок | **757 PASS** (два отдельных прогона) |
+| LLM evaluation | 43/44 сценариев (97,7%) |
+| Обязательные LIVE-проверки | PASS |
+| Ruff, компиляция, согласованность зависимостей и Compose | PASS |
 
-Targeted checks are one-line commands:
+Результаты зафиксированы в итоговой технической приёмке владельцем. В unit-прогоне осталось 20 известных предупреждений `PTBUserWarning`; результат LLM evaluation не является гарантией безошибочной работы AI на произвольных запросах.
 
-```bash
-.venv/bin/pytest -q tests/unit/test_m7_synchronization.py
-TEST_DATABASE_URL=postgresql+asyncpg://USER:PASSWORD@HOST:5432/restaurant_test_m7 .venv/bin/pytest -q tests/integration/test_m7_synchronization_postgres.py
-.venv/bin/python -m compileall -q app/synchronization scripts/sync_menu.py scripts/sync_settings.py
-```
+## 8. Сценарии демонстрации
 
-The integration database must be isolated, migrated to `0004`, and have `test` in its name.
+Для проверки основных функций используйте следующие сценарии (имена блюд и FAQ соответствуют приложенным демонстрационным данным):
 
-## Administration and FAQ completion (M7.2)
+| Сценарий | Ожидаемый результат |
+|---|---|
+| `/start`, «До скольки ресторан работает по будням?» | Ответ на основе FAQ |
+| «Покажи брускетту с томатами», открытие меню кнопкой | Карточка блюда и навигация по категориям |
+| «Добавь две брускетты с томатами», изменение количества кнопками | Актуальная корзина и серверный расчёт |
+| Оформление с тестовыми контактами, выбор доступного времени | Итог с доставкой, возможность редактирования и явного подтверждения |
+| Подтверждение заказа | Запись заказа и позиций в PostgreSQL, последующее событие в тестовом Calendar |
+| Вопрос о ресторане, отсутствующий в FAQ | Безопасный ответ, запись в разделе неотвеченных вопросов |
+| Изменение тестового FAQ в Sheets и синхронизация | Обновлённый ответ без перезапуска приложения |
 
-When explicitly enabled, open `http://127.0.0.1:8000/admin`. The same Basic Auth
-credentials protect the panel, every sync POST and `/admin/unanswered`. The panel
-links to the configured Sheet and provides independent POST forms for FAQ, Menu
-and Settings. Each form carries an action-bound signed CSRF token valid for 15
-minutes. GET and unsupported methods never synchronize. HTML is server-rendered,
-escaped, JavaScript-free and returned with no-store, content-type, frame, CSP and
-referrer protections.
+Используйте синтетические контакты и не направляйте демонстрационные заказы в реальный ресторан. При демонстрации Calendar дождитесь завершения фоновой передачи.
 
-Google Sheets is the editing interface. Synchronization is manual and successful
-changes are used without a backend restart. FAQ retains the empty-active-source
-guard and Admin never exposes the CLI `--allow-empty-source` override. Menu is a
-complete authoritative snapshot: an empty source is rejected and omitted rows
-become unavailable. Settings requires all six approved keys. The panel reports
-only safe status categories and service counters; it never renders raw external
-bodies, source values, credentials or tracebacks. Existing CLI commands remain
-available:
+### Скриншоты
 
-```bash
-python -m scripts.sync_faq
-python -m scripts.sync_menu
-python -m scripts.sync_settings
-```
+Демонстрация основных функциональных возможностей проекта представлена в разделе [Скриншоты работы приложения](docs/screenshots/).
 
-Menu and Settings retain their PostgreSQL transaction guarantees. FAQ uses Qdrant
-ordering safeguards but is not a PostgreSQL transaction, so a failed FAQ sync is
-not presented as a guaranteed full rollback; inspect safe metadata before retrying.
+## 9. Ограничения MVP
 
-One process-local gate permits only one Admin synchronization at a time; a second
-request receives HTTP 409. The gate is retained until an underlying operation
-finishes even if its request is cancelled. It is not a distributed or cross-process
-lock and does not cover CLI commands. For MVP operation, never run an Admin sync
-and any sync CLI concurrently. Existing PostgreSQL advisory locks remain in force,
-but cross-process FAQ synchronization safety is not claimed.
+- Один ресторан, один экземпляр backend с Telegram polling; распределённая координация и масштабирование не реализованы.
+- Нет онлайн-оплаты, полноценного чата с оператором и автоматических Telegram-уведомлений о последующем статусе Calendar. Администратор редактирует FAQ в Sheets, а не во встроенном редакторе.
+- Работа зависит от внешних API, доступности сети, квот и тарифов. Бюджет эксплуатации зависит от нагрузки и инфраструктуры.
+- AI может ошибаться; достоверность зависит от качества базы знаний. Отдельные неполные запросы на показ блюда могут вернуть список вместо фотокарточки.
+- Полная анонимизация свободного текста, политика хранения и удаление исторических checkpoint с PII не реализованы. Полное соответствие GDPR и production security не заявляются.
+- Промышленное развёртывание требует дополнительных мер защиты инфраструктуры, резервного копирования и управления данными.
 
-Actual FAQ fallback/unavailable/error outcomes add one `pending` row to the
-existing `unanswered_questions` table without changing the user response.
-Successful answers, clarification, catalog/order paths and graph replay do not.
-`/admin/unanswered` shows only the latest 100 records, newest first, and is
-read-only. Common email, phone, contact-introduction, Telegram-handle and token
-patterns replace the whole stored text with a fixed marker; malformed, empty or
-over-500-character input receives a separate unsafe marker. Original controls,
-DEL/C1 controls and invisible Unicode formatting characters also receive that
-marker before whitespace normalization. This deterministic
-detection is conservative but cannot guarantee recognition or anonymization of
-arbitrary names, addresses or other PII in free text.
+## 10. Документация
 
-Every FAQ outcome emits one structured metadata event with fixed category/route,
-enumerated outcome and reason, random correlation ID and persistence result. It
-does not include raw question, answer, retrieved context, Telegram/thread identity
-or order data. A persistence failure is logged by exception type only and never
-blocks the existing safe FAQ fallback.
-
-Basic Auth must not be exposed over remote plaintext HTTP. Nonlocal deployment is
-supported only behind correctly configured HTTPS termination and trusted proxy/network
-policy. The application intentionally does not trust arbitrary client-supplied
-`X-Forwarded-*` headers as proof of TLS. Do not set `APP_BIND_HOST=0.0.0.0` merely
-to obtain remote access; provide reviewed TLS and proxy trust configuration first.
-
-## Migrations
-
-Migrations never run at application startup:
-
-```bash
-uv run alembic upgrade head
-docker compose exec backend /app/.venv/bin/alembic upgrade head
-```
-
-Never point migration integration tests at a working database.
-
-LangGraph's official saver owns its own additive schema. Initialize it explicitly after PostgreSQL is healthy and before enabling Telegram polling:
-
-```bash
-uv run python -m scripts.setup_checkpoints
-docker compose run --rm --no-deps backend \
-  /app/.venv/bin/python -m scripts.setup_checkpoints
-```
-
-The command is repeatable and protected by a PostgreSQL advisory lock. It creates/updates `checkpoint_migrations`, `checkpoints`, `checkpoint_blobs`, and `checkpoint_writes`. It is deliberately separate from application Alembic migrations and is never executed automatically at backend startup.
-
-Migration `0002` adds explicit `menu_items.dietary_tags TEXT[] NOT NULL DEFAULT '{}'`. Apply it through the normal explicit Alembic command before using M4 tools against a database. Dietary tags are source data; they are never inferred from ingredients or allergens. M7.1 imports the explicit Google Sheets Menu column without a new migration.
-
-Migration `0003` adds nullable `menu_items.image_path VARCHAR(255)`. It stores only
-a relative logical reference such as `dishes/bruschetta_tomatoes.jpg`; files and
-binary image data are not stored in PostgreSQL.
-
-## Development menu seed
-
-After applying migration `0002`, populate a development database with the 15-item synthetic European menu using an explicit command:
-
-```bash
-uv run python -m scripts.seed_menu
-docker compose exec backend /app/.venv/bin/python -m scripts.seed_menu
-```
-
-The command is idempotent: stable UUIDs and `dev-menu-*` source IDs identify only its own rows. A repeated run restores those rows to the declared seed values without creating duplicates or changing other menu records. It performs no schema migration, does not run at backend startup, and never deletes arbitrary data. Review `DATABASE_URL` before running it; the command writes to the configured database and prints only safe JSON counters.
-
-After those 15 rows exist, assign the agreed logical image references manually:
-
-```bash
-APP_ENV=development uv run python -m scripts.seed_dish_images
-```
-
-This separate idempotent command changes only `image_path`, validates all 15 UUIDs
-before updating, and uses one transaction. It never runs at startup and does not
-require physical photos. `APP_ENV=development` is only an explicit operator guard;
-it does not prove that `DATABASE_URL` points to a development database, so verify
-the target independently before running it.
-
-## MCP menu tools
-
-The server can be launched by an MCP host over stdio:
-
-```bash
-uv run python -m mcp_server
-```
-
-The backend-facing `MenuMcpClient` launches that fixed module command with a restricted child environment and validates structured results. All tools read PostgreSQL in read-only transactions:
-
-- `search_menu(query?, category?, dietary_tags?)` returns at most 20 available dishes; omitted/blank query browses the menu in deterministic order;
-- `get_dish(dish_id)` returns current details, price, dietary data, and availability;
-- `calculate_cart(items)` requires a nonempty cart, aggregates duplicate IDs and returns the authoritative current EUR `subtotal_minor` without delivery;
-- `list_categories()` returns categories containing available dishes, counts, and the category string as both ID and name;
-- `browse_menu(category, offset=0, limit=5)` pages available dishes in one required, nonblank category (maximum 120 characters). Offset is non-negative and limit is 1–20. PostgreSQL orders by lowercased name and dish ID, returns `has_more`, and does not create a catalog snapshot. An unknown category returns an empty page;
-- `inspect_cart(items)` accepts an empty list, preserves input order and reports current prices and availability. Missing items retain ID and quantity with null price fields; unavailable items retain their price but do not contribute to `available_subtotal_minor`. It does not create a quote, mutate cart state, or authorize checkout.
-
-Cart inputs are bounded to 20 lines, quantity 1–20 per dish after aggregation, and 100 total units. Missing/unavailable dishes, unsupported currencies, or invalid items reject the complete `calculate_cart` calculation; `inspect_cart` reports missing/unavailable items instead and does not replace strict checkout calculation. Search permits a query up to 200 characters and at most 10 dietary tags.
-
-## M5 cart and confirmation
-
-The Telegram order flow supports menu search/details, Russian word forms through canonical lookup plus PostgreSQL full-text fallback, atomic multi-item add, ordered multi-action plans for add/set/decrement/remove, clear/view, delivery contacts, concrete schedule-valid ASAP or exact `DD.MM.YYYY HH:MM` delivery time, authoritative quote, and explicit confirmation. The read-only category tools do not yet imply a Telegram catalog UI. The LLM receives the current non-contact message plus a bounded allowlisted `OrderContext` and returns a typed proposal or cart plan; backend code resolves dish IDs and owns cart mutations, prices and validation. Stored contacts and full checkpoint are excluded from the LLM context; a user may nevertheless type personal data in an ordinary non-contact message. Multi-action dishes are resolved and validated before a candidate cart is committed in one state update.
-
-Outside contact collection, bounded semantic clarification and server-side choices support safe continuation. During name, phone, address and time collection or editing, ordinary text is handled only by the deterministic validator for the expected field, without FAQ or LLM calls; the dedicated cancel-checkout callback preserves the cart. Session- and revision-bound callbacks reject stale actions, and the bounded update replay guard prevents duplicate mutations.
-
-While checkout is explicitly suspended, the expected contact stage is preserved but ordinary text is never captured into it. Contact-like text is rejected before LLM/RAG; safe dish/restaurant questions can use the existing semantic/FAQ paths without resuming checkout. Only the current session-bound **Вернуться к оформлению** action resumes. Exact `Меню`, `🍽 Меню`, `Корзина`, and `🛒 Корзина` commands are handled before active contact input and create the same suspension transition. Each real ACTIVE → SUSPENDED transition emits one notice; subsequent suspended navigation does not repeat it.
-
-Natural dish requests use one strict semantic result. An explicit request to see a dish opens the existing authoritative `DISH_DETAIL` catalog card (including photo/text fallback); questions about price, ingredients or allergens receive only the grounded requested property. The model never assigns a dish UUID or supplies factual dish data. Telegram provides a persistent two-button reply keyboard (`🍽 Меню`, `🛒 Корзина`) on replies that do not require inline markup; contextual inline catalog/checkout controls are retained.
-
-`restaurant_settings` must contain a canonical non-negative integer `delivery_fee_minor`. There is no application default. For the approved development value:
-
-```sql
-INSERT INTO restaurant_settings (key, value)
-VALUES ('delivery_fee_minor', '350')
-ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
-```
-
-Delivery-slot settings are also PostgreSQL runtime data. Add only missing synthetic DEV values with:
-
-```bash
-uv run python -m scripts.seed_settings
-# or: docker compose exec backend /app/.venv/bin/python -m scripts.seed_settings
-```
-
-The command uses `ON CONFLICT DO NOTHING`: it preserves all existing values and never inserts or updates `delivery_fee_minor`. Its weekly schedule is demonstrational, not confirmed restaurant delivery hours. M7.1 Settings sync is a separate explicit production-shaped operation and does not change these DEV seed semantics. ASAP and manual selection both save a concrete timezone-aware timestamp and require **Подтвердить время / Выбрать другое время** before a fresh summary.
-
-The final summary has revision- and independent-session-bound inline actions: **Подтвердить / Изменить / Отменить заказ**. Checkout can be explicitly suspended into the catalog, cart, or FAQ without losing validated fields. FAQ mode is entered only by its session-bound button and supports multiple questions until explicit **Вернуться к оформлению**. Cart changes during suspension invalidate the quote but preserve contacts. Every rendered summary has a fresh opaque session ID, so buttons from an older summary cannot confirm, edit, or cancel after navigation and return. Edit offers cart, name, phone, address, time, and fresh-summary choices; time editing reuses the bounded date/slot button picker. A real change invalidates the previous quote and requires explicit confirmation again. Cancel requires a second destructive confirmation.
-
-Current explicit confirmation creates one durable `orders(calendar_pending)` row, immutable `order_items`, and one `calendar_jobs(pending)` row after authoritative revalidation. Telegram immediately truthfully reports that the order is saved and restaurant transfer is pending; it does not wait for Google. Calendar success later moves the durable order to `placed`. Legacy M5 confirmed snapshots are not auto-placed. Telegram responses continue to use the sanitized delivery helper and existing replay/session guards.
-
-Для абсолютно нового Telegram thread первый catalog checkpoint сохраняет canonical business `draft_revision=0`. Навигация не увеличивает revision; первая cart mutation создаёт revision 1. Поэтому HOME → category → dish → `+` работает без предварительного text order action и так же работает после DEV reset. Mutation callbacks по-прежнему требуют exact active token, acknowledged message ID и revision. Safe stale diagnostics выводит только bounded reason code (`token_mismatch`, `active_message_mismatch`, `business_revision_mismatch` и фактические соседние варианты), без callback token, thread/chat ID, cart или user text.
-
-## DEV-only reset одного Telegram test thread
-
-`scripts/reset_test_thread.py` — ручной аварийный инструмент только для development acceptance. Он использует официальный `AsyncPostgresSaver.aprune([thread_id], strategy="delete")` и полностью удаляет из `checkpoints`, `checkpoint_blobs` и `checkpoint_writes` состояние одного exact thread: корзину, контакты, checkout, до пяти confirmed snapshots, semantic/replay/pending metadata и catalog navigation. Операция необратима средствами приложения. Она не меняет `conversation_state`, `checkpoint_migrations`, меню, settings, заказы или Calendar и не является production retention/pruning solution.
-
-Все три команды требуют exact `APP_ENV=development`. Это только guard: значение не доказывает, что `DATABASE_URL` указывает на development database. Перед reset владелец обязан проверить имя БД в `status`, exact thread ID и остановить backend и любой другой writer этого thread. Межпроцессного lock у CLI нет.
-
-Получение thread ID использует тот же production HMAC helper и текущий `THREAD_ID_HMAC_KEY_ID`. Наиболее безопасен интерактивный ввод: chat ID не печатается в результате и не попадает в shell history/process arguments.
-
-```bash
-docker compose run --rm --no-deps -e APP_ENV=development backend /app/.venv/bin/python -m scripts.reset_test_thread resolve-thread
-```
-
-Вариант `resolve-thread --chat-id CHAT_ID` допустим, но numeric chat ID сохранится в shell history и может быть виден в process list. Инструмент не выводит secret/chat ID, не перечисляет threads, не обращается к Telegram API и не пишет в PostgreSQL. В текущем проекте нет безопасного handler/log/tool для получения numeric chat ID: владелец должен взять ID из уже доверенного локального источника. Не используйте сторонних Telegram-ботов, не раскрывайте bot token/HMAC secret и не просматривайте checkpoint payloads. Если ID неизвестен, reset заблокирован; минимальный project-native способ его получения требует отдельного архитектурного согласования.
-
-Полный owner runbook (все команды однострочные):
-
-1. Собрать backend из актуального working tree: `docker compose build backend`.
-2. Остановить backend и другие writers exact test thread: `docker compose stop backend`.
-3. Получить собственный numeric test chat ID из доверенного локального источника и интерактивно вычислить exact thread ID командой выше.
-4. Проверить итоговую Compose-конфигурацию без вывода значений secrets: `docker compose config -q`.
-5. Выполнить read-only status: `docker compose run --rm --no-deps -e APP_ENV=development backend /app/.venv/bin/python -m scripts.reset_test_thread status --thread-id THREAD_ID`.
-6. Проверить `database`, `found`, counts всех трёх checkpoint-таблиц, `confirmed_snapshots` и `reset_allowed` (при limit-case ожидается `confirmed_snapshots=5`; `unknown`/`unavailable` не считать нулём). Имя БД само по себе не доказывает её безопасность.
-7. Осознанно подтвердить потерю состояния и выполнить exact reset: `docker compose run --rm --no-deps -e APP_ENV=development backend /app/.venv/bin/python -m scripts.reset_test_thread reset --thread-id THREAD_ID --confirm-thread-id THREAD_ID`.
-8. Повторить status из шага 5 и подтвердить `found=false`, нулевые counts и `confirmed_snapshots=unavailable`.
-9. Восстановить backend: `docker compose up -d backend`.
-10. Проверить запуск: `docker compose ps backend` и `docker compose logs --tail=100 backend`, затем `curl --fail http://localhost:8000/health/live` и `curl --fail http://localhost:8000/health/ready`.
-11. Первым Telegram-действием открыть меню, затем карточку блюда и выполнить первую кнопочную mutation. Не выполнять предварительную natural-language cart mutation: она может скрыть fresh-conversation revision defect. После проверки начать checkout и отменить его до confirmation; не создавать confirmed snapshot только ради reset-проверки.
-
-CLI возвращает JSON и ненулевой exit code при ошибке, не печатает traceback, DSN, credentials, PII или произвольный exception text. `RESET_OUTCOME_UNKNOWN` и `VERIFICATION_FAILED` означают: не повторять reset автоматически, запустить только read-only status. При `STATUS_FAILED` сначала проверить configuration/connectivity без destructive команды. При отказе до reset исправить конкретный guard/configuration. Если backend не запускается, оставить его остановленным, проверить safe startup logs/health и не продолжать Telegram acceptance. После успешной проверки возобновление backend выполняет только владелец.
-
-## Tests
-
-Unit tests use synthetic fixtures and mocks and need no real Google/OpenAI/Telegram credentials:
-
-```bash
-uv run pytest tests/unit
-```
-
-Qdrant integration tests create and remove only unique `faq_test_*` collections:
-
-```bash
-TEST_QDRANT_URL=http://localhost:6333 uv run pytest tests/integration/test_faq_qdrant.py
-```
-
-Migration integration tests require a separately provisioned empty PostgreSQL database whose name contains `test`:
-
-```bash
-TEST_DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/restaurant_test \
-  uv run pytest tests/integration/test_migrations.py
-```
-
-Official saver integration tests require a separate test PostgreSQL URL and remove only their unique synthetic thread rows:
-
-```bash
-TEST_CHECKPOINT_DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/restaurant_checkpoint_test \
-  uv run pytest tests/integration/test_agent_checkpoint_postgres.py
-```
-
-MCP stdio integration tests require a separately migrated PostgreSQL database whose name contains `test`. They insert and remove only unique synthetic menu rows:
-
-```bash
-TEST_MCP_DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/restaurant_mcp_test \
-  uv run pytest tests/integration/test_mcp_stdio_postgres.py
-```
-
-The M5 integration test uses the same guarded test-only URL, real stdio MCP, official checkpoint, and restores its synthetic setting/menu rows:
-
-```bash
-TEST_MCP_DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/restaurant_m5_test \
-  uv run pytest tests/integration/test_m5_order_postgres.py
-```
-
-Manual Telegram checks should use synthetic contact data and cover `/start` in idle/draft/confirmed; multi-item and ordered multi-action requests; typo and ambiguity clarification without partial mutation; inline ASAP/manual time; FAQ outside contact collection; deterministic handling and cancellation during contact collection; summary editing; stale callbacks and replay; restart recovery; repeated confirmation; and preservation of earlier confirmed snapshots. Verify afterward that business order/calendar tables remain unchanged.
-
-Live Google Sheets/OpenAI/Qdrant verification has passed on synthetic FAQ data, including update and deactivation without restart. Telegram `/start` and FAQ chat flows have also been verified. HTTP diagnostics remain enabled, with centralized redaction of tokens, API keys, authorization headers, URL passwords, and exception tracebacks.
-
-## Current status
-
-M1–M6 are accepted under D78 / ADR-048; M7.1 and M7.2 are incrementally accepted by the owner. M7.3 automated regression is PASS, but Owner LIVE acceptance remains required; M7 is not accepted and schema revision remains `0004`.
-
-The accepted Low MVP limitation UX-A5-04 is that an incomplete named-dish viewing request may return a correct one-item list rather than a photo card. FEATURE-01/02, checkpoint retention/pruning, multi-instance locking, ambiguous free-text PII and Telegram delivery/keyboard visibility remain backlog or residual risks. Acceptance is for the agreed MVP scope, not a production-readiness claim.
-
-## Next milestones
-
-The next activity is owner review of M7.2. Do not start M7.3 automatically; its full regression and LIVE acceptance require separate authorization.
+- [Учебное задание](docs/Restaurant_AI_Agent_Educational_Assignment.docx) — постановка задачи и формат сдачи.
+- [Техническое задание](docs/Restaurant_AI_Agent_Technical_Assignment_RU.docx) — назначение, аудитория, требования, ограничения и риски.
+- [Архитектура приложения](docs/ARCHITECTURE.md) — компоненты, потоки и Mermaid-диаграммы.
+- [Архитектура базы данных](docs/DATABASE_ARCHITECTURE.md) — модель данных, ER-диаграмма, транзакции и checkpoint.

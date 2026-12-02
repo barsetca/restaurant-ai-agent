@@ -1,167 +1,317 @@
 # Архитектура Restaurant AI Agent
 
-## M7.3-P11.1 Admin progress feedback
+Restaurant AI Agent — учебный AI-ассистент одного ресторана. Он отвечает на вопросы гостей, помогает выбрать блюда, управляет корзиной и оформляет заказы на доставку через Telegram. Сотрудники ресторана редактируют исходные данные в Google Sheets и запускают их синхронизацию через защищённую веб-панель.
 
-The protected Admin panel remains server-rendered and POST/redirect-free for each independent sync action. Each response generates a fresh CSP nonce and includes only a fixed nonce-authorized progressive-enhancement script. The script has no interpolated user data or inline event handler: it exposes an `aria-live` progress status, changes the submitted action label, disables all sync buttons, prevents duplicate submits and resets restored BFCache pages. Normal HTML form submission remains the no-JavaScript path. The server continues to own `AdminSyncGate`, result classification and status codes; successful results add a UTC completion timestamp and monotonic duration to the existing counters.
+Документ описывает архитектуру завершённого MVP. Инструкции по запуску приведены в [README](../README.md), модель хранения — в [архитектуре базы данных](DATABASE_ARCHITECTURE.md).
 
-## M7.3-A2 bounded information verification and checkout recovery
+## 1. Архитектурный подход
 
-The primary intent model remains the sole classifier for normal actions. Only after it emits `faq`, `clarify`, or generic `unsupported` may the adapter call a second, constrained structured domain classifier with the message only: `restaurant_information` routes to FAQ, `outside_domain` routes to unknown, and action/uncertain cases preserve the safe primary outcome. This verifier neither determines FAQ coverage nor receives contacts, checkpoint state, callbacks or catalog data. Invalid `delivery_info` variant fields are an allowlisted repair condition: one corrected structured retry is permitted; repeated invalid output fails closed.
+Приложение построено как модульный backend на Python и FastAPI с отдельным локальным MCP-процессом. Это не микросервисная платформа: модули имеют разделённую ответственность, но основной backend развёртывается как единое приложение.
 
-Confirmed menu unavailability can be recovered consistently while returning to a summary, during confirmation, or during D76 placement reconciliation. It preserves the cart and contacts, clears old quote/summary/placement authority, opens a fresh `editing_cart` checkout session, and offers session-bound inline Menu/Cart/cancel controls plus the persistent reply keyboard. The catalog suspension/resume path retains `editing_cart` as its return stage.
+Основные принципы:
 
-## M7.3-A1 runtime authority and recovery
+- **Гибридный AI-агент:** языковая модель распознаёт намерения и предлагает структурированные действия; бизнес-логика проверяет и исполняет их детерминированно.
+- **RAG (Retrieval-Augmented Generation):** ответы на общие вопросы ресторана формируются на основе найденных записей базы знаний.
+- **MCP (Model Context Protocol):** стандартизированный интерфейс чтения меню и расчёта корзины, изолированный от записи заказов.
+- **Управление состоянием:** LangGraph сохраняет состояние диалога в PostgreSQL, позволяя продолжать оформление после перезапуска.
+- **Надёжность заказа:** транзакционная запись заказа и задания на интеграцию с календарём; внешняя операция выполняется асинхронно.
+- **Разделение источников данных:** Google Sheets используется для редактирования, PostgreSQL и Qdrant — для работы приложения без обращения к таблицам на каждый запрос.
 
-Restaurant informational intent and FAQ coverage are separate concerns. The bounded structured classifier may choose `faq` for general restaurant information without asserting that Qdrant contains an answer. A typed `restaurant_information_request` unsupported reason is the only controlled semantic fallback to FAQ; generic unsupported/unknown, contact stages, callbacks and privacy-blocked text retain their existing routes. FAQ grounding, safe fallback and unanswered persistence remain owned by the existing FAQ node and observer.
+## 2. Общая схема системы
 
-Current delivery values use a typed `delivery_info` action with `fee`, `schedule`, `weekday_schedule`, `minimum_lead_time`, `booking_horizon` or `available_slots`. The handler reads `OrderSettingsRepository` on every request; schedule/fee are formatted deterministically and available slots reuse `available_delivery_dates`/`delivery_slots_for_date`. It never queries FAQ for operational fallback. Menu operational facts remain Menu MCP authority, and restaurant-hall hours remain ordinary FAQ rather than delivery schedule.
+```mermaid
+flowchart TD
+    Guest[Гость] <--> TG[Telegram Bot API]
+    Staff[Сотрудник ресторана] --> Admin
+    Staff --> Sheets[Google Sheets]
+    subgraph Backend[FastAPI — единый backend]
+        Bot[Telegram-адаптер]
+        Agent[LangGraph / AgentService]
+        FAQ[FAQ / RAG]
+        Order[Корзина и оформление]
+        Catalog[Интерфейс каталога]
+        Client[MCP-клиент и менеджер]
+        Admin[Веб-панель]
+        Sync[Сервисы синхронизации]
+        Worker[Calendar worker]
+        Bot <--> Agent
+        Agent --> FAQ
+        Agent --> Order
+        Agent --> Catalog
+        Order --> Client
+        Catalog --> Client
+        Admin --> Sync
+    end
+    TG <--> Bot
+    Agent <--> AI[OpenAI API]
+    FAQ <--> AI
+    FAQ <--> Q[Qdrant]
+    Agent <--> PG[(PostgreSQL)]
+    Order --> PG
+    Client <-->|stdio| MCP[Локальный MCP-сервер]
+    MCP -->|Только чтение| PG
+    Sheets -->|Чтение| Sync
+    Sync --> AI
+    Sync --> Q
+    Sync --> PG
+    Admin -->|Неотвеченные вопросы| PG
+    PG <--> Worker
+    Worker <--> GC[Google Calendar API]
+```
 
-During confirmation, D76 reconciliation is still the first boundary. A `calculate_cart` tool rejection is not assumed to mean unavailability: the dialog calls existing `inspect_cart`, recovers into existing `editing_cart` only when missing/unavailable lines are confirmed, retains contacts/cart, and invalidates quote, summary session, placement key and old callback revision. Other MCP failures retain the safe technical error. Reconfirmation warnings are part of the response rendered before the fresh summary and use the existing Telegram delivery/markup path.
+### Технологический стек
 
-**Статус:** M1–M6 и M7.1 ACCEPTED; M7.2 IMPLEMENTED / TARGETED TESTED / OWNER REVIEW REQUIRED; M7/M7.3 NOT ACCEPTED / NOT STARTED; schema `0004`.
+| Область | Технологии |
+|---|---|
+| Backend | Python 3.12, FastAPI, asyncio |
+| Telegram | python-telegram-bot, long polling |
+| AI и управление диалогом | OpenAI API, LangChain, LangGraph |
+| Семантический поиск | OpenAI embeddings, Qdrant |
+| База данных | PostgreSQL, SQLAlchemy async, asyncpg, Alembic |
+| Состояние диалога | langgraph-checkpoint-postgres, AsyncPostgresSaver, Psycopg async pool |
+| Меню | Python MCP SDK v2, stdio |
+| Интеграции | Google Sheets (gspread), Google Calendar REST API |
+| Администрирование | HTML, формируемый сервером FastAPI, минимальный JavaScript |
+| Инфраструктура и тесты | Docker Compose, uv, pytest, HTTPX |
 
-## M7.2 Admin и FAQ outcomes
+## 3. Компоненты приложения
 
-Единственный existing FastAPI application условно регистрирует `app/admin` только
-при `ADMIN_ENABLED=true`. Router server-rendered, без JavaScript/external assets:
-Basic Auth защищает все routes, signed action-bound CSRF защищает три POST, а один
-process-local cancellation-safe gate не допускает параллельные Admin mutations.
-Orchestrator переиспользует FAQ/Menu/Settings sync services; отдельного backend,
-job queue или startup sync нет. Default Compose publish — loopback-only. Remote
-доступ допустим только через отдельно доверенную HTTPS infrastructure; application
-не считает клиентские `X-Forwarded-*` доказательством secure transport.
+| Модуль | Ответственность |
+|---|---|
+| `app/main.py`, `app/core` | Жизненный цикл приложения, конфигурация, централизованное логирование |
+| `app/api` | Проверка работоспособности и служебные endpoints |
+| `app/bot` | Приём Telegram updates, обработка кнопок, отправка сообщений и фотографий |
+| `app/agent` | LangGraph, маршрутизация, состояние диалога, защита от повторной обработки |
+| `app/rag` | Загрузка FAQ, embeddings, поиск в Qdrant, проверка обоснованности ответа |
+| `app/orders` | Распознавание намерений, корзина, контакты, интервалы доставки, подтверждение и запись заказа |
+| `app/catalog_ui` | Модель экранов каталога, навигация, формирование интерфейса и реестр кнопок |
+| `app/menu` | Контракты меню, SQL-запросы, поиск и расчёт стоимости |
+| `app/mcp`, `mcp_server` | Типизированный клиент, управление локальным процессом и инструменты MCP |
+| `app/calendar` | Формирование событий, фоновая обработка заданий и повторные попытки |
+| `app/synchronization` | Синхронизация меню и настроек |
+| `app/admin` | Защищённая панель, ручная синхронизация и просмотр неотвеченных вопросов |
+| `app/db` | Модели SQLAlchemy и доступ к бизнес-БД |
 
-FAQ observer остаётся optional dependency и не меняет публичный `answer() -> str`
-или LangGraph state. Assistant владеет outcomes обычного FAQ execution; graph
-добавляет только unavailable/exception boundary, поэтому одна execution не создаёт
-duplicate event/row. Metadata event содержит fixed enums, random correlation ID и
-persistence result. Fallback persistence использует существующую таблицу через
-shared async engine; DB failure изолирован от user response. Non-FAQ/replay paths
-observer не вызывают.
+## 4. Обработка запросов и управление диалогом
 
-## Контекст
-Telegram (`python-telegram-bot`, long polling) → FastAPI application / LangGraph → ветви FAQ RAG, меню через MCP и оформление заказа. Один backend deployment + локальный отдельный MCP process; без микросервисной платформы.
+```mermaid
+flowchart TD
+    U[Сообщение или callback Telegram] --> G[AgentService: блокировка диалога и проверка update]
+    G --> D{Детерминированные правила}
+    D -->|Повтор или устаревшее действие| X[Безопасное отклонение]
+    D -->|Кнопка или точная команда| B[Обработка действия сервером]
+    D -->|Активный сбор контактов| V[Валидация ожидаемого поля]
+    D -->|Обычный текст| P{Локальная проверка приватности}
+    P -->|Обнаружены чувствительные данные| X
+    P -->|Допустимый текст| L[LLM: типизированное намерение]
+    L -->|Общий вопрос| F[FAQ / RAG]
+    L -->|Меню или корзина| M[Детерминированная логика и MCP]
+    L -->|Условия доставки| S[Настройки PostgreSQL]
+    L -->|Неоднозначность или вне области| C[Уточнение или безопасный ответ]
+    B --> R[Результат обработки]
+    V --> R
+    F --> R
+    M --> R
+    S --> R
+    C --> R
+    R --> K[Сохранение состояния и ответ Telegram]
+```
 
-## Компоненты
-- `browse_menu.category` обязателен и не может быть пустым или состоять только из пробелов; неизвестная категория дает пустую страницу.
-- `app/bot`: получение Telegram updates, привязка user/thread, передача сообщений в workflow.
-- `app/api`: health и служебные endpoints; `app/admin`: disabled-by-default защищённый UI, ручная синхронизация и read-only unanswered view.
-- `app/agent`: typed LangGraph state, state-aware hybrid FAQ/order routing, bounded Telegram replay guard и semantic history, application service и official PostgreSQL checkpointer.
-- `app/orders`: allowlisted `ContextBuilder`, OpenAI-compatible flat strict DTO, action-specific DTO normalization с raw-output PII gate и повторной domain validation в `action/actions/clarify/unsupported`; распознанный hard quantity overflow преобразуется backend adapter в typed `validation_error`, максимум один LLM repair retry разрешен только для allowlisted missing/count rules, adapter создает single proposal либо ordered cart plan, deterministic cart/contact/time/confirmation state machine, read-only delivery settings repository и MCP orchestration. Optional redacted DTO debug logging выключено по умолчанию и разрешено только в local/dev environments.
-- `app/rag`: read-only Google Sheets `FAQ` adapter, валидация, LangChain/OpenAI embeddings, идемпотентный Qdrant sync, retrieval и grounded answer service.
-- `app/menu`: typed contracts, SQLAlchemy repository с transaction-level `READ ONLY`, SQL pagination категорий/меню, batch cart inspection, bounded search и детерминированный cart subtotal в integer minor units.
-- `app/catalog_ui`: pure UI domain для пяти экранов каталога. JSON-safe `CatalogUiState` хранится как optional поле существующего LangGraph checkpoint; active и pending navigation contexts разделены, renderer получает только заранее прочитанные DTO, bounded callback registry и prepare/ack lifecycle не изменяют order state.
-- `app/bot/catalog_runtime.py` оркестрирует bounded read-only MCP reads, graph checkpoint/replay, delivery и ack; `catalog_delivery.py` преобразует DTO в Telegram HTML/inline keyboard, предпочитает edit и допускает send fallback только после достоверного edit rejection. Timeout/unknown и `message is not modified` fail closed.
-- На pristine thread первый catalog transition сохраняет canonical `draft_revision=0` вместе с UI checkpoint; навигация revision не повышает. Mutation registry всегда получает integer revision, поэтому первая кнопка работает без text warmup. Missing/malformed revision в уже существующем state не принимается. Stale diagnostics использует только bounded reason code без identifiers/tokens/cart/user content.
-- Optional media действует только для `DISH_DETAIL`: pure renderer переносит relative `image_path`, а `app/bot/catalog_media.py` на Telegram adapter boundary безопасно открывает `static/dishes`, bounded-читает и проверяет JPEG/PNG через Pillow вне event loop. Невалидный файл или caption длиннее 1024 rendered characters даёт неизменённую text card. Checkpoint хранит только фактические `text/photo` и relative path; bytes, handles и Telegram `file_id` не сохраняются. При text↔photo новое сообщение становится authoritative после durable ack, затем старое очищается best-effort.
-- D19 text-to-catalog bridge передаёт из agent adapter только `last_action` и authoritative referenced dish UUID. Successful explicit «покажи/открой» вызывает existing catalog recovery `DISH_DETAIL`; informational `dish_info` сохраняет text и добавляет existing HOME navigation. Renderer/media/delivery/pending/ack/callback authority не дублируются; LLM не получает Telegram IDs/tokens/revisions и не меняет cart. Standalone `меню` нормализует whitespace/case до routing; substrings не перехватываются.
-- Категории отображаются страницами по 10 с отдельным checkpoint offset, блюда — по 5 и `has_more`; recovery пустой dish page выполняет максимум один bounded previous-page read. Пока существует pending render, resolver отклоняет `INCREMENT`/`DECREMENT`; navigation callbacks интерпретируются только через acknowledged active context.
-- `mcp_server`: отдельный Python MCP SDK v2 process, stdio; read-only tools `search_menu`, `list_categories`, `browse_menu`, `get_dish`, `inspect_cart`, `calculate_cart` читают PostgreSQL.
-- `app/mcp`: typed backend client adapter и application-scoped `PersistentMenuMcpManager`. FastAPI lifespan до запуска Telegram polling поднимает один local stdio child, передаёт только DB URL/log level, применяет bounded startup/tool/shutdown timeouts и валидирует structured output. Catalog и `OrderDialog` получают lease через прежний async-context-manager contract; один manager lock сериализует MCP work разных threads, но не удерживается во время Telegram delivery или LLM calls.
-- `app/orders`: детерминированные расчеты, валидация, сохранение подтвержденного заказа.
-- `app/calendar`: создание события из сохраненного заказа, `calendar_jobs`, retry и идемпотентность.
-- `app/db`: SQLAlchemy models, migrations, DB access.
-- `app/synchronization`: M7.1 `Menu`/`Settings` sync из read-only Google Sheets или CSV fixture; FAQ сохраняет M2 implementation.
+Схема показывает логические ветви, а не точную последовательность всех узлов графа. Проверки кнопок, отмены и точных команд выполняются до передачи свободного текста модели.
 
-## Основные потоки
-1. **Telegram/LangGraph:** сообщение/callback + `update_id` → HMAC-derived versioned thread → один compiled `StateGraph` с `AsyncPostgresSaver` → duplicate/out-of-order guard → callback/destructive/exact deterministic guards. На contact-stage любой ordinary text немедленно идет только в validator ожидаемого поля; FAQ, embeddings, contextual extractor, semantic continuation и text-команды не вызываются. Вне contact-stage при необходимости строится allowlisted `OrderContext` и выполняется strict contextual extraction. Checkout callbacks содержат action + draft revision + independent checkout session ID; destructive callbacks используют собственный pending confirmation ID. Все callbacks проходят тот же `AgentService`/per-thread lock и проверяются по current stage/revision/session до mutation. Replay result, mutation и bounded semantic event сохраняются одним checkpoint node update.
-2. **Меню M4/M5:** backend adapter → local stdio MCP server → `MenuService` → read-only PostgreSQL transaction. `search_menu` сохраняет прежний bounded search contract. `list_categories` агрегирует только категории с available dishes. `browse_menu` читает available dishes одной категории страницами `offset/limit` (default 5, max 20) со stable order `lower(name), id`. `inspect_cart` одним batch lookup сохраняет входной порядок, отмечает missing/unavailable и считает только `available_subtotal_minor`; это не quote и не разрешение checkout. Detail/availability берутся через `get_dish`; authoritative checkout subtotal — только `calculate_cart`.
-   Backend reuse одного initialized MCP process между callbacks. Timeout, broken transport или cancellation инвалидируют session и закрывают child; следующий запрос под тем же manager lock создаёт replacement. Неизвестная операция никогда автоматически не повторяется. Shutdown сначала останавливает Telegram polling, затем ожидает active MCP lease и закрывает child до checkpoint/engine teardown.
-3. **Pure catalog UI A3.2:** navigation сначала изменяет только requested catalog context; renderer формирует `RenderedScreen` из переданных `list_categories`/`browse_menu`/`get_dish`/`inspect_cart` DTO. `prepare_render` создает новый short token, revision и pending registry, не меняя acknowledged active screen. Только matching acknowledgement переносит pending registry в active; callback `cat:1:<token>:<index>` разрешается исключительно через active bounded registry. Для будущих cart actions дополнительно обязательны acknowledged message ID и exact draft revision. Telegram delivery/mutation adapter отсутствует до A3.3+.
-4. **Telegram catalog delivery A3.3:** `/start`, text, `order:*`, «Меню» и `cat:1:*` используют один service-level per-thread lock. Catalog prepare проходит отдельную ветвь того же LangGraph: update replay metadata и pending UI фиксируются одним terminal node update до Telegram API. Только confirmed edit/send success с фактическим message ID допускает ack checkpoint. Inline catalog navigation предпочитает edit existing active UI message. Явное Reply Keyboard действие «Меню» — recovery UX: оно намеренно отправляет новый HOME через controlled single `sendMessage`, не пытаясь edit saved `active_message_id`, поскольку Telegram не сообщает backend о локально удаленной пользователем истории. Это не automatic retry и не blind resend; прежние callback tokens инвалидируются. Duplicate/out-of-order updates не доставляются повторно. Cart mutations/checkout из catalog UI остаются неисполняемыми до A3.4.
-5. **Telegram cart mutations и checkout entry A3.4 (ACCEPTED 2026-11-23):** mutation callback разрешается только из acknowledged active registry при совпадении message ID и `draft_revision`. Runtime под общим thread lock читает server-side cart, применяет существующие cart domain operations, получает fresh MCP DTO и одним catalog graph node сохраняет business delta, pending render и replay metadata. Telegram acknowledgement меняет только UI active/pending metadata. Поэтому timeout/crash после prepare не повторяет mutation, а duplicate/restart update отсекается replay. CART price rows/subtotal формируются из `inspect_cart` + authoritative `calculate_cart`; persisted valid quote может добавить delivery/total. Fixed catalog checkout action направляется в existing `OrderDialog` без LLM и вместе с checkout state инвалидирует catalog callback authority. Owner LIVE подтвердил `+,+,−`, cart invariants, checkout entry/cancel и persistent MCP reuse; real order confirmation не выполнялся. Полноценная checkout suspension/FAQ interleaving остаётся A4.
-4. **Заказ M5/M6.1/D76:** LLM предлагает только bounded intent/cart plan; placement authority отсутствует. Deterministic checkout сохраняет stable `placement_confirmation_key` и Telegram owner вместе с summary до первой business attempt. Explicit current session/revision confirmation вызывает прямой `OrderPlacementService`: одна PostgreSQL `SERIALIZABLE` transaction блокирует проверяемые menu/settings rows `FOR SHARE`, повторно валидирует contacts, availability, prices, fee и delivery slot, затем создаёт `orders` + historical `order_items` + одну pending `calendar_jobs`. Unique `orders.confirmation_key` и `calendar_jobs.order_id` защищают от дублей. После commit checkpoint хранит только durable reference; cart/contacts/quote/full current snapshot очищаются. Unknown commit outcome сохраняет checkpoint flag и original immutable snapshot/key: до explicit retry нельзя начать новый или изменить checkout; retry reconciliation идёт до current price/availability/slot validation. Legacy M5 confirmed snapshots сами не размещаются; для нового checkout требуется новое явное подтверждение.
-5. **Google Calendar M6.2/D77:** один lifespan-owned worker с 5-second PostgreSQL polling последовательно claim-ит due job как `processing` и завершает DB transaction до внешнего вызова. Google REST adapter использует service-account Calendar Events scope, `AuthorizedSession`, 15-second timeout и `asyncio.to_thread`. Событие строится только из immutable order/items snapshot; stable ID `ord<UUID hex>` и private durable-order marker обеспечивают create/retry/restart reconciliation. Успех атомарно сохраняет event ID и статусы `placed`/`succeeded`. Normal Calendar API errors получают максимум пять attempts с 30s/2m/10m/30m; interrupted processing/DB-finalization recovery может повторно обработать existing job за пределом этого лимита только с тем же ID. Multi-instance lease и отдельная инфраструктура намеренно отсутствуют.
-6. **M7.1 Menu/Settings sync:** explicit CLI полностью читает и валидирует Google Sheets или CSV snapshot до DB transaction. Menu transaction serializes concurrent sync, locks current rows в stable source-ID order, сохраняет existing UUID, применяет diffs и деактивирует omitted authoritative IDs. Settings независимо locks/updates ровно шесть runtime rows через existing validators. Placement сохраняет Menu→Settings `FOR SHARE` authority и видит committed old/new values, а не partial mutation. Runtime order flow никогда не читает Sheets.
-3. **Заказ:** корзина → server-side расчет и проверка доставки → сбор контактов → показ итога → явное подтверждение → повторная валидация → PostgreSQL order + snapshots → `calendar_jobs` → Google Calendar.
-4. **Изменение FAQ:** оператор запускает существующий CLI либо M7.2 Admin POST → read-only Sheets/fixture → полная валидация → сравнение `content_hash` → embeddings только измененных записей → upsert → удаление stale points. Пустой active source при непустом index блокируется; намеренная очистка доступна только CLI через `--allow-empty-source` и сохраняет metadata point. Рестарт backend не нужен. Menu/Settings CLI sync реализован в M7.1 и переиспользуется M7.2 Admin.
+### 4.1. Роль языковой модели
 
-## M5.2-A4 checkout suspension и summary sessions
+LLM получает текущий допустимый текст и ограниченный `OrderContext`. Ответ модели — строгий DTO: действие, последовательность действий с корзиной, запрос уточнения или неподдерживаемое намерение. Модель не назначает идентификаторы блюд, не вычисляет цены и не подтверждает заказ.
 
-Business `order_stage` не подменяется UI view. Optional checkpoint context хранит bounded return stage, mode и opaque navigation ID без копии contacts. Explicit session-bound callback включает FAQ mode либо приостанавливает checkout перед catalog/cart; только FAQ mode направляет последующий ordinary text в existing RAG. Resume восстанавливает exact edit stage или первый missing contact, а при полной форме строит authoritative fresh quote. Suspended catalog mutations используют existing cart operations и сохраняют contacts/return context. Каждый summary render создаёт независимый 12-character session ID; current revision и exact summary session проверяются сервером для Confirm/Edit/Cancel, а любой реальный выход очищает authority независимо от business revision.
+Backend разрешает ссылки на блюда через MCP, проверяет параметры и допустимость действия в текущем состоянии. Составные изменения корзины проверяются до применения; при неоднозначности пользователь получает уточнение без частичного изменения корзины. Для отдельных заранее разрешённых ошибок структуры предусмотрена максимум одна исправляющая попытка LLM.
 
-## M5.2-A4 delivery slots
+Для некоторых результатов `faq`, `clarify` и общего `unsupported` допускается дополнительная ограниченная классификация области вопроса. Она получает только сообщение, отличает информацию о ресторане от вопросов вне его области и не определяет наличие ответа в базе знаний. Неопределённый результат не расширяет полномочия первичной модели.
 
-`OrderSettingsRepository` читает timezone, weekly JSON schedule, slot step, lead, horizon и fee из `restaurant_settings` в read-only PostgreSQL transactions. Pure `delivery_slots` code ищет/валидирует concrete timezone-aware timestamps; schedule intervals half-open и допускают несколько окон в день. `collecting_time` создаёт candidate, `awaiting_time_confirmation` даёт session-bound Confirm/Choose another, и только Confirm строит fresh quote. Те же стадии существуют для edit. Resume/restart и order confirmation повторно валидируют timestamp против текущих settings; stale slot не получает authority summary, а заменяется ближайшим candidate. Legacy `None` никогда не подтверждается новым flow и возвращается к time selection. Google Sheets Settings и M6 placement в этом пути отсутствуют.
+### 4.2. Состояние и защита от повторов
 
-Date/time picker не хранит business truth в handler: optional JSON-safe `delivery_picker` содержит opaque session, edit mode, bounded date/slot ISO lists, selected date и offsets страниц. Handler формирует только labels и index callbacks; calculator остаётся единым владельцем schedule/lead/horizon/DST validation. Navigation/pagination не меняют `draft_revision`. Fresh catalog checkout очищает transient order callback envelope перед graph route, а suspended Resume использует отдельный `checkout_navigation_id`; поэтому fresh и genuine stale authority не смешиваются. Recovery и post-cancel navigation также одноразовые session-bound transitions.
+Один скомпилированный LangGraph использует официальный `AsyncPostgresSaver`. Состояние содержит корзину, этап оформления, проверенные контакты, расчёт заказа, ограниченные метаданные навигации и повторов, а также до 10 типизированных семантических событий без полной истории сообщений.
 
-## M5.2-A4 final UX authority и transient feedback
+- Идентификатор диалога формируется из Telegram chat ID с помощью HMAC-SHA256 и версии ключа.
+- Запросы одного диалога сериализуются через `asyncio.Lock`; разные диалоги могут обрабатываться параллельно.
+- Повторные и пришедшие не по порядку updates проверяются ограниченным механизмом replay-защиты.
+- Кнопки проверяются по актуальной ревизии корзины, сессии оформления или контексту каталога. Устаревшие кнопки не получают права изменять заказ.
+- Состояние, результат операции и метаданные повтора сохраняются согласованным обновлением узла графа.
 
-Этот scope принят владельцем 2026-11-24: final Telegram matrix UX-03/17/18/19/20/21/22/23/24/25/26 — PASS. Deterministic checkout охватывает cart/contact flow, suspension/resume, FAQ interleaving, time picker/ASAP/explicit slot confirmation, PostgreSQL delivery settings и restart recovery; он не создаёт durable business order, Calendar side effect или Sheets Settings sync.
+Пул checkpointer отделён от SQLAlchemy-пула бизнес-БД. Таблицы официального saver создаются отдельной командой `scripts.setup_checkpoints`, а не автоматически при старте и не миграциями Alembic.
 
-Catalog root всегда содержит server-rendered cart button; count вычисляется как сумма quantities. Cart item title и current quantity являются inert entries того же acknowledged callback registry, а `−`, `+`, remove продолжают ссылаться на stable dish UUID. Suspended catalog/cart добавляет отдельный `CANCEL_CHECKOUT`, который проходит current catalog token/message/revision, затем existing checkout session и destructive confirmation barrier.
+## 5. FAQ и база знаний
 
-Stale summary warning не наследует current summary controls. `OrderDialog` создаёт отдельный optional `stale_summary_navigation_id`; recovery callback повторно валидирует cart/contacts/slot, получает fresh MCP quote и создаёт новую summary session без navigation-only revision bump. Empty/cancelled state направляется к актуальному checkout/cart stage. Post-checkout-cancel Menu/Cart используют новый `post_cancel_navigation_id`, а не authority завершённой session.
+Google Sheets (`FAQ`) — редактируемый источник пар вопрос–ответ. При синхронизации записи валидируются, для новых и изменённых записей вычисляются embeddings OpenAI, а Qdrant хранит поисковый индекс.
 
-Production callback path дополнительно классифицирует только summary `confirm`/`edit`/`cancel` в `AgentService` под тем же per-thread lock: exact current revision/session продолжает исходную операцию, mismatch становится internal-only `recover_stale_summary`. Внешний Telegram allowlist не принимает internal action; malformed/foreign/non-summary callbacks сохраняют прежние fail-closed guards. Root catalog navigation явно допускает `CATEGORIES → CART`; это navigation-only transition и не меняет cart или `draft_revision`.
+При запросе пользователя выполняется семантический поиск с настраиваемыми `top_k` и порогом релевантности. Модель формирует структурированное решение о достаточности и непротиворечивости найденного контекста. Ответ выдаётся только при наличии обоснования; иначе используется безопасный ответ о недостатке информации.
 
-FAQ typing — transient delivery concern, не checkpoint state. Task-local graph hook срабатывает только в FAQ node, запускает один managed Telegram chat-action task и cleanup в `finally`; Telegram action failure не влияет на FAQ response. Deterministic catalog/cart/checkout paths hook не вызывают. Все operation/recovery messages должны содержать актуальную navigation authority, а summary destructive controls допустимы только рядом с fresh summary content.
+Общие сведения о ресторане относятся к FAQ. Актуальные цены, наличие, состав блюд и параметры доставки берутся из соответствующих операционных источников, а не из RAG.
 
-## M5.2-A5.2-R1 media delivery corrections
+При отсутствии ответа, недоступности FAQ или ошибке обработки регистрируется одна запись `pending` в `unanswered_questions`. Успешные ответы, другие ветви и повторная доставка результата не создают такие записи. Ошибка сохранения не блокирует ответ пользователю. Администратор просматривает последние 100 записей и может дополнить базу знаний в Google Sheets.
 
-Descriptor-relative media opening сохраняет root/dishes/file FDs, `O_NOFOLLOW`, `fstat`, regular-file и bounded-read checks; final file open дополнительно использует Linux `O_NONBLOCK`, поэтому FIFO не блокирует resolver до validation. File read и Pillow decode остаются внутри `asyncio.to_thread`.
+## 6. Меню, MCP и каталог Telegram
 
-Delivery выбирает same-photo fast path до вызова resolver, если совпадают authoritative kind/path/message ID и caption помещается в Telegram limit. В этом пути редактируются только caption/markup; последующее удаление, повреждение или замена локального файла намеренно не влияет на уже доставленное photo. Missing edit target перед новой delivery выполняет fresh resolver validation. First-photo, text/photo и different-photo transitions всегда валидируют текущие bytes.
+### 6.1. Контракт MCP
 
-`BadRequest` classification узкая: confirmed missing edit target разрешает одну recovery delivery; `message is not modified` сохраняет pending/no-resend policy; только `image_process_failed`, `media_empty`, `photo_content_type_invalid`, `photo_ext_invalid` и `photo_invalid_dimensions` разрешают media-to-text fallback. Unknown API rejection не вызывает fallback/resend; timeout/transport ambiguity не получает ack/cleanup. Cleanup остаётся строго после durable actual-result acknowledgement.
+Все шесть инструментов читают PostgreSQL в транзакциях `READ ONLY`.
 
-## Границы ответственности
-- LLM не вычисляет цены и не совершает необратимые действия без backend validation.
-- MCP инструменты меню и M5 settings repository только читают данные; запись заказа и Calendar остаются M6.
-- MCP tool bounds: 20 search results, browse limit максимум 20, 10 dietary tags, 20 cart input lines/distinct lines, quantity 1–20 после aggregation и максимум 100 units. SQL LIKE wildcards экранируются.
-- `dietary_tags` — явные source данные PostgreSQL; их запрещено выводить из отсутствия ingredients/allergens. M7.1 Menu sync импортирует explicit source column.
-- PostgreSQL — runtime source of truth для меню/настроек/заказов; Google Sheets — редактируемый источник; Qdrant — runtime searchable index FAQ, не БД заказов.
-- Graph state содержит только JSON-safe dialog/replay primitives: message/intent/response/error, pseudonymous conversation ID, callback action/revision/optional confirmation ID, independent checkout session ID, cart, optional pending destructive/semantic state, pending single-action batch либо multi-action plan/candidates, validated contacts, quote, current/archive confirmed snapshots, bounded processed updates и до 10 typed semantic events без raw user/assistant history. Callback data не содержит PII; credentials, Telegram objects, clients и ORM entities в state не входят.
-- M3.2 использует `langgraph-checkpoint-postgres` `AsyncPostgresSaver` поверх отдельного Psycopg async pool; SQLAlchemy/asyncpg остаётся клиентом бизнес-БД и health query.
-- Saver и pool создаются один раз на FastAPI lifespan только при `TELEGRAM_ENABLED=true`, schema readiness проверяется до polling, ресурсы закрываются после остановки polling. DDL не выполняется на startup.
-- `scripts.setup_checkpoints` явно и повторяемо вызывает official `setup()` под session advisory lock. Official tables не управляются Alembic приложения.
-- Сообщения одного `thread_id` сериализуются per-thread `asyncio.Lock`; разные thread обрабатываются параллельно. Один Telegram polling instance остаётся deployment invariant; multi-instance distributed locking не реализован.
+| Инструмент | Назначение |
+|---|---|
+| `search_menu` | Поиск доступных блюд по запросу, категории и диетическим признакам |
+| `list_categories` | Категории с доступными блюдами и их количество |
+| `browse_menu` | Постраничный просмотр доступных блюд выбранной категории |
+| `get_dish` | Актуальные сведения, цена и доступность блюда |
+| `inspect_cart` | Проверка позиций, включая отсутствующие и недоступные блюда; промежуточная сумма доступных позиций |
+| `calculate_cart` | Строгий расчёт стоимости непустой корзины без доставки |
 
-## Инфраструктура
-FastAPI, PostgreSQL, Qdrant в Docker Compose; FAQ и M5 dialog работают внутри существующего backend. Credentials монтируются read-only и не копируются в image. MCP не является Compose service: `MenuMcpClient` запускает локальный stdio subprocess on demand. Telegram polling допускается только в одном backend instance и выключен по умолчанию.
+`inspect_cart` не заменяет окончательный расчёт. `calculate_cart` отклоняет весь расчёт при недоступных или некорректных позициях. Денежные значения хранятся и рассчитываются в целых минимальных единицах валюты (евроценты). Диетические признаки берутся только из явных исходных данных, а не выводятся из отсутствия ингредиентов или аллергенов.
 
-## Безопасность
-Contact stages имеют раннюю routing boundary и пустой LLM action allowlist: text имени, телефона, адреса и времени не попадает ни в order LLM, ни в FAQ retrieval/embeddings/answerer. Semantic history записывает только typed `contact_input`, но не значение поля. `OrderContext` не принимает contacts, raw checkpoint, callback/session data, responses или snapshot bodies.
+Поиск ограничен 20 результатами и 10 диетическими признаками. Максимальный размер страницы MCP — 20; корзина ограничена 20 входными позициями, количеством 1–20 на блюдо после объединения и 100 единицами суммарно. SQL-шаблоны поиска экранируются.
 
-Credentials только из environment/секретов; тестовые данные; FAQ validation отклоняет email/phone-like content; отсутствие исходного пользовательского текста в FAQ logs; ограниченный контекст и timeouts внешних API. Contextual order LLM получает только `OrderContext`: без contacts, IDs, callback/session data, raw checkpoint/snapshots/replay responses; contact stages не вызывают contextual extractor, а obvious PII patterns вне их fail closed. Semantic history хранит только typed action/result и optional trusted public dish label. Regex gate не считается абсолютной PII detection. MCP child получает минимальный environment с `DATABASE_URL` и `LOG_LEVEL`, не получает Telegram/OpenAI/HMAC secrets; DSN/password зарегистрированы в redactor child process. Expected menu errors не содержат DB details, unexpected errors логируют только exception type. Telegram chat ID преобразуется HMAC-SHA256 с отдельным `THREAD_ID_HMAC_SECRET`; versioned key ID допускает контролируемую будущую ротацию без ложной миграции старых thread. Централизованный `LogRecord` redactor санитизирует `msg`, `args`, URL/header credentials и traceback до передачи handlers; JSON formatter повторяет redaction для поздних `extra` fields. Telegram HTTP timing logs содержат только method, endpoint без token, status и duration. Единый response sender логирует только operation/attempt/outcome/duration/exception type; один retry разрешен только для chained `httpx.ConnectError`, а ambiguous timeout не повторяется. Checkpoint не откатывается при delivery failure; durable outbox остается вне M5.
+### 6.2. Жизненный цикл MCP
 
-## Открытые технические детали
-Retention/pruning official checkpoint tables с validated PII, distributed coordination при будущем multi-instance deployment и auth для admin уточнять отдельными решениями. LangGraph terminal pending write при failure финального checkpoint может восстановить старый state либо весь terminal batch; per-operation partial cart не возникает, но гарантия обязательного rollback к старой корзине потребовала бы изменения transaction semantics official saver. M3 routing/persistence boundaries закреплены ADR-015–018; hybrid M5 authority/confirmation/replay — ADR-021, multi-action policy — ADR-022.
+`PersistentMenuMcpManager` запускает один локальный stdio-процесс до Telegram polling и повторно использует его для запросов. Менеджер сериализует обращения к процессу, ограничивает время запуска, вызовов и завершения, проверяет структурированные результаты. Блокировка не удерживается во время вызовов LLM или доставки сообщений Telegram.
 
-Отложенная privacy-задача: определить срок хранения и безопасное удаление PII из исторических official checkpoint versions. Очистка текущего contact state при отмене checkout не удаляет старые checkpoint versions; retention не реализуется в M5.2-A2.3.
+При нарушении транспорта, тайм-ауте или отмене сессия инвалидируется; следующий запрос создаёт новый процесс. Операция с неизвестным результатом автоматически не повторяется. MCP не является отдельным сервисом Docker Compose и не получает секреты Telegram или OpenAI.
 
-## M5.2-A2.3 semantic continuation
+### 6.3. Каталог и интерфейс
 
-- Optional typed `pending_clarification` хранится official checkpointer как bounded JSON-safe reason, allowlisted choices, return stage и 12-character session ID. Raw messages, prompts, contacts и произвольный payload туда не входят.
-- Semantic callback повторно использует envelope `order:<action>:<draft_revision>:<session_id>` и проходит replay, revision и session validation. Existing numbered dish disambiguation остается отдельным catalog-resolution mechanism.
-- При active clarification `ContextBuilder` выставляет `expected_input=clarification_choice` и сужает LLM allowlist до server-side choices. A1 destructive stages имеют приоритет; FAQ/topic switch инвалидирует pending без потери checkout fields.
-- Backend-only `last_referenced_dish_id` устанавливается только после catalog resolution. LLM видит лишь public name; details/allergens перечитываются через свежий `get_dish(dish_id)`.
-- Previous-order query читает только current/archive confirmed checkpoint snapshot и явно отличает его от отсутствующего до M6 business order/status. Mutation, Calendar и snapshot update не выполняются.
+Каталог включает категории, список блюд, карточку блюда и корзину с серверной навигацией. Категории выводятся по 10, блюда — по 5. Постоянная клавиатура «Меню» / «Корзина» используется там, где не требуется контекстная inline-клавиатура.
 
-## M5.2-A2.3 deterministic checkout boundary
+Модуль `app/catalog_ui` формирует экран из заранее полученных DTO. Новый контекст кнопок сначала сохраняется как ожидающий доставки (`pending`), а становится активным только после подтверждённого ответа Telegram (`ack`). Изменения корзины сохраняются до доставки экрана; повтор update не должен повторять бизнес-операцию. Навигация сама по себе не увеличивает ревизию корзины.
 
-- При новом checkout один раз показывается предупреждение о последовательном сборе имени, телефона, адреса и времени и возможности проверить/изменить данные перед подтверждением. При редактировании предупреждение не повторяется.
-- Все восемь initial/edit contact stages принимают ordinary text только как ожидаемое поле. Name/address проходят Unicode NFC и allowlist validation; phone содержит 7–15 ASCII digits с optional leading `+`; time остается deterministic.
-- «Отменить оформление» доступно на каждой contact stage, сохраняет cart, очищает unconfirmed contacts/quote/session и возвращает `idle`; это не A1 destructive cancel.
-- Checkout session — optional 12-character JSON-safe token в existing checkpoint. Time/cancel callbacks обязаны совпасть по action, current stage, `draft_revision` и session; old/legacy/wrong-session buttons fail safe. Старые checkpoints без token продолжают принимать field text, но session-bound callbacks не исполняют.
+Карточка блюда может содержать локальную фотографию. Файлы ограничены директорией `static/dishes`, проверяются на допустимый тип, размер и корректность JPEG/PNG вне event loop. При неподходящем файле используется текстовая карточка. При неопределённом результате Telegram API не выполняется слепая повторная отправка. Очистка предыдущего сообщения возможна только после подтверждения нового.
 
-## M5.2-A5-R5 semantic execution and Telegram navigation
+Явная просьба показать блюдо может открыть карточку; запрос конкретного свойства возвращает данные из актуального меню без обязательного открытия фотографии.
 
-The existing contextual order extractor remains the only natural-language classifier. Its strict DTO carries a dish action mode (`card`, targeted attribute, or general description) and optional ingredient referent. The LLM supplies public search text only. `OrderDialog` resolves candidates through the existing menu gateway, rereads `DishDetail`, owns ambiguity/unavailable/error policy, and emits an optional server-resolved catalog-open ID. The Telegram adapter may consume that ID only through existing catalog recovery; renderer, media resolver, pending delivery, acknowledgement, active-message authority and callbacks are unchanged. Targeted answers are deterministic projections of authoritative fields and never open a photo card implicitly.
+## 7. Оформление заказа и Google Calendar
 
-Global reply navigation is one persistent two-button keyboard. Telegram cannot combine it with inline markup on the same message, so delivery selects required contextual inline markup first and otherwise attaches the global keyboard; it never sends a second keyboard-only message. Exact normalized Menu/Cart text is routed before contact capture. Existing catalog and checkout inline keyboards remain authoritative for contextual actions.
+### 7.1. Детерминированное оформление
 
-Suspension is an execution boundary over existing optional checkpoint fields, not a new stored enum. ACTIVE → SUSPENDED preserves `order_stage`, contacts, cart and return stage, creates navigation authority and marks one logical notification. In SUSPENDED, contact capture is disabled at execution time; contact-like data is rejected before any LLM/RAG call. Safe semantic queries use a bounded general-action context projection containing no contacts, raw checkpoint, replay body or session token. Only explicit session-bound resume clears suspension. Repeated navigation remains suspended without a second transition notification. No DB schema, MCP contract, delivery-calculator or callback-envelope change is introduced.
+Пользователь выбирает блюда, изменяет корзину, вводит имя, телефон, адрес и выбирает время доставки. При активном сборе контактов обычный текст обрабатывается только валидатором ожидаемого поля — без вызова LLM, FAQ и embeddings.
 
-### R5.1 hardening boundary
+Пользователь может приостановить оформление, вернуться к меню, корзине или вопросам и затем явно продолжить. Контакты и этап возврата сохраняются; сбор контактов в приостановленном режиме отключён. Изменение корзины аннулирует предыдущий расчёт, но не введённые контакты.
 
-The suspension privacy gate is data-shape based and stage-independent; it is not an intent list. Detectable sensitive shapes are rejected before either order extraction or FAQ embeddings. The system cannot perfectly distinguish all free-form PII from restaurant language locally; this limitation is retained as an owner decision rather than hidden behind keyword exceptions. Legacy FAQ suspension dispatches clear FAQ questions directly, while dish/card/cart wording returns to the normal typed semantic path. Catalog-only/inline legacy paths can issue a one-time best-effort ReplyKeyboard offer tracked by optional `global_keyboard_offered`; this state is delivery-attempt metadata, never a device-visibility assertion.
+`OrderSettingsRepository` читает актуальные настройки из PostgreSQL: часовой пояс, расписание, шаг интервалов, минимальное время подготовки, горизонт бронирования и стоимость доставки. Единый калькулятор проверяет конкретные timestamps с учётом часового пояса и перехода на летнее/зимнее время. Время подтверждается отдельно перед показом итогового заказа.
 
-### R5.2 approved MVP policy
+Каждый итоговый экран получает новую сессию подтверждения. Изменение данных или выход из него лишает старые кнопки полномочий. При подтверждённой недоступности блюда приложение сохраняет корзину и контакты, сбрасывает устаревший расчёт и возвращает пользователя к редактированию.
 
-The common semantic extractor now decides FAQ as well as dish/cart intent for every suspension mode; a question mark is not a FAQ router. A number alone is not an address signal, so numeric quantity requests remain available. The local guard remains before external calls for detected PII, but owner accepts residual ambiguity for PII without a detectable local shape. Global-keyboard delivery metadata remains best-effort: a marker-write failure cannot interrupt catalog delivery and may only result in a later repeated offer.
+### 7.2. Транзакционная запись и асинхронная интеграция
 
-### R5.3 targeted final corrections
+```mermaid
+sequenceDiagram
+    participant U as Пользователь
+    participant B as Backend
+    participant P as PostgreSQL
+    participant W as Calendar worker
+    participant C as Google Calendar
+    U->>B: Явное подтверждение заказа
+    B->>B: Проверка сессии и ключа подтверждения
+    B->>P: SERIALIZABLE: повторная проверка и запись
+    Note over B,P: orders + order_items + calendar_jobs
+    P-->>B: Commit
+    B-->>U: Заказ сохранён, передача ожидается
+    W->>P: Получить готовое задание
+    P-->>W: Зафиксированный снимок заказа
+    W->>C: Создать или сверить событие по стабильному ID
+    alt Успех
+        C-->>W: ID события
+        W->>P: placed / succeeded
+    else Ошибка API
+        C-->>W: Ошибка
+        W->>P: Запланировать повтор или завершить с ошибкой
+    end
+```
 
-A directed request to view one named dish is a `dish_info/card` semantic instruction, while list/search and targeted facts remain separate typed outcomes. During suspended checkout, a deterministic cart mutation still advances business revision and invalidates summary, but preserves the saved checkout return stage rather than resetting it to `idle`; navigation-token-authorised resume/cancel therefore retains its stage authority. This does not relax stale callback or navigation-token validation.
+`OrderPlacementService` повторно проверяет контакты, доступность, цены, стоимость и интервал доставки в одной транзакции `SERIALIZABLE`. Строки меню и настроек защищаются блокировками `FOR SHARE`. Создаются заказ `calendar_pending`, исторические позиции с зафиксированными ценами и одно задание `pending` для календаря.
+
+Уникальные `orders.confirmation_key` и `calendar_jobs.order_id` предотвращают дубли. При неизвестном результате commit сохраняется исходный ключ и неизменяемый снимок; явная повторная попытка сначала сверяет существующий заказ. После успешной записи текущие контакты и корзина очищаются, сохраняется ссылка на заказ.
+
+Фоновый worker опрашивает PostgreSQL каждые 5 секунд. Он фиксирует получение задания до обращения к Google, не удерживая транзакцию во время сетевого вызова. Событие формируется из сохранённого снимка заказа, а стабильный ID `ord<UUID hex>` и служебная метка позволяют сверять результат после повторов и перезапуска.
+
+Для обычных ошибок Calendar предусмотрено до пяти попыток с интервалами 30 секунд, 2, 10 и 30 минут. Восстановление прерванной обработки может выйти за этот лимит, но использует тот же ID события. Google REST-вызовы выполняются вне event loop с тайм-аутом 15 секунд. Успешная интеграция атомарно обновляет заказ и задание. Отдельное асинхронное уведомление пользователя об итоговом статусе Calendar не реализовано.
+
+## 8. Синхронизация и администрирование
+
+```mermaid
+flowchart LR
+    A[Администратор] --> S[Google Sheets]
+    A --> T[Веб-панель или CLI]
+    T --> V[Чтение и валидация источника]
+    S --> V
+    V --> F[FAQ: сравнение хешей]
+    F --> E[Embeddings изменённых записей]
+    E --> Q[Qdrant: обновление индекса]
+    V --> M[Menu: сравнение полного снимка]
+    V --> N[Settings: проверка шести параметров]
+    M --> P[(PostgreSQL)]
+    N --> P
+```
+
+Каждый источник синхронизируется отдельной явной операцией. Автоматическая синхронизация при старте не выполняется. Для локальных проверок поддерживаются CSV-источники.
+
+| Источник | Механизм обновления |
+|---|---|
+| `FAQ` | Сравнение `content_hash`, embeddings только новых/изменённых записей, обновление и удаление устаревших точек Qdrant. Пустой активный источник при непустом индексе блокируется; намеренная очистка возможна только специальным CLI-флагом. |
+| `Menu` | Полная валидация снимка до транзакции, сохранение существующих UUID, применение изменений, деактивация отсутствующих исходных идентификаторов. Пустой источник отклоняется. |
+| `Settings` | Независимая транзакция обновления шести обязательных настроек с повторным использованием бизнес-валидаторов. |
+
+Menu и Settings обновляются транзакционно. FAQ использует защитный порядок операций Qdrant, но не гарантирует полный транзакционный rollback. Успешные изменения доступны без перезапуска backend.
+
+Веб-панель по умолчанию отключена. При включении она предоставляет ссылку на Google Sheets, независимые POST-формы синхронизации и просмотр неотвеченных вопросов. Редактирование выполняется в Sheets, а не в отдельном редакторе приложения. Панель показывает безопасные категории результата, счётчики, время завершения и длительность успешных операций.
+
+Basic Auth защищает все маршруты панели, подписанные CSRF-токены привязаны к действию. HTML формируется сервером; небольшой фиксированный JavaScript с CSP nonce показывает прогресс и блокирует повторную отправку. Без JavaScript формы продолжают работать. Один локальный `AdminSyncGate` предотвращает параллельные операции панели, включая отмену HTTP-запроса. Он не является распределённой блокировкой: одновременный запуск CLI и синхронизации через панель не поддерживается.
+
+## 9. Хранение данных и границы ответственности
+
+| Хранилище | Роль |
+|---|---|
+| Google Sheets | Редактируемые исходные FAQ, меню и настройки |
+| Qdrant | Поисковый индекс FAQ, не база заказов |
+| PostgreSQL | Актуальное меню, настройки, заказы, позиции, задания Calendar, неотвеченные вопросы и состояние диалога |
+| Локальная файловая система | Фотографии блюд и подключаемые конфигурационные файлы |
+| Google Calendar | Представление сохранённых заказов для ресторана |
+
+PostgreSQL является источником истины для операционных данных. Google Calendar не определяет факт сохранения заказа, а LLM и MCP не имеют полномочий самостоятельно записывать заказ. Подробности таблиц, связей и миграций вынесены в [DATABASE_ARCHITECTURE.md](DATABASE_ARCHITECTURE.md).
+
+## 10. Логирование, исключения и безопасность
+
+### Логирование
+
+Централизованный redactor очищает сообщения, аргументы, URL, заголовки и traceback до передачи обработчикам логов. JSON formatter дополнительно обрабатывает поздние поля `extra`. HTTP-диагностика содержит метод, endpoint без токена, статус и длительность; отправка Telegram — операцию, попытку, результат, длительность и тип исключения.
+
+FAQ регистрирует структурированные события с фиксированными категориями, причиной, случайным correlation ID и результатом сохранения. Исходный вопрос, ответ, найденный контекст, идентификаторы пользователя и данные заказа в такие логи не включаются. Неотвеченные вопросы хранятся отдельно в БД с проверкой чувствительных шаблонов. Отладочное логирование DTO отключено по умолчанию и допускается только в local/dev с редактированием чувствительных данных.
+
+### Обработка исключений
+
+- Ошибки ввода и неоднозначность приводят к уточнению или безопасному отказу, а не к частичному изменению корзины.
+- Ошибки MCP и внешних API ограничены тайм-аутами; технические детали не показываются пользователю.
+- Ошибка FAQ или сохранения неотвеченного вопроса не должна блокировать безопасный ответ.
+- При неопределённом результате записи заказа выполняется сверка по ключу подтверждения; Calendar использует отдельную устойчивую очередь заданий.
+- Для отправки Telegram одна повторная попытка допускается только при подтверждённом `httpx.ConnectError`; неопределённый тайм-аут не повторяется. Ошибка доставки не откатывает сохранённое состояние.
+
+### Защита данных
+
+Секреты передаются через конфигурацию окружения и подключаемые файлы, не встраиваются в образ. MCP-процесс получает минимальное окружение. Google Sheets используется с правами чтения. Контакты, raw checkpoint, callback-токены и служебные идентификаторы не передаются в контекст LLM. При обнаружении чувствительных шаблонов вне сбора контактов запрос блокируется до внешних AI-вызовов.
+
+Панель использует экранирование HTML, CSP, защиту от CSRF и заголовки безопасности. Публикация порта backend по умолчанию ограничена loopback; удалённый доступ требует доверенной HTTPS-инфраструктуры. Basic Auth нельзя использовать через открытый HTTP.
+
+Эти меры не означают гарантированную анонимизацию произвольного текста или полное юридическое соответствие GDPR. Исторические версии checkpoint могут содержать проверенные контакты; очистка текущего состояния не удаляет их автоматически.
+
+## 11. Развёртывание и проверка архитектуры
+
+Docker Compose объединяет backend, PostgreSQL и Qdrant. FastAPI управляет жизненным циклом пулов БД, графа, Telegram polling, MCP и фонового Calendar worker. Telegram polling выключен по умолчанию и допускается только в одном экземпляре backend. При остановке polling завершается до освобождения MCP и ресурсов хранения состояния. Миграции и настройка checkpoint выполняются явно.
+
+Архитектурные границы проверяются модульными тестами, изолированными интеграционными тестами PostgreSQL/Qdrant/MCP, оценкой AI-ответов и ручными сценариями Telegram и Google-интеграций. Команды запуска тестов приведены в README. Для тестов используются синтетические данные и отдельные тестовые ресурсы.
+
+## 12. Ограничения текущей архитектуры
+
+- MVP рассчитан на один ресторан и один экземпляр backend; распределённые блокировки, горизонтальное масштабирование и многопользовательская изоляция ресторанов не реализованы.
+- Онлайн-оплата и полноценный чат с живым оператором не входят в объём MVP.
+- Работа AI и внешних интеграций зависит от доступности API, квот и качества исходных данных.
+- Автоматическое удаление исторических checkpoint с персональными данными не реализовано; локальное обнаружение PII не покрывает все варианты свободного текста.
+- Для Telegram нет отдельной устойчивой очереди доставки сообщений; неопределённые результаты сетевых вызовов обрабатываются консервативно.
+- Нет отдельного уведомления Telegram об окончательном результате фоновой передачи заказа в Calendar.
+- Промышленное развёртывание требует дополнительных мер инфраструктурной безопасности, резервного копирования и политики хранения данных.
+
+Архитектура соответствует согласованному MVP, а не заявлению о готовности к промышленной эксплуатации.
